@@ -97,6 +97,10 @@ func (p *GitDarPuller) PullDar(ctx context.Context, dep *damlpackage.ParsedDarDe
 		}
 	}
 
+	if pulled, ok := p.pullDarFromGitHub(ctx, dep); ok {
+		return pulled, nil
+	}
+
 	_, _ = fmt.Fprintf(os.Stderr, "Resolving git dependency: fetching %s\n", gitparse.DescribeGitFetch(dep.Git))
 
 	cloneURL := dep.Git.CloneURL.String()
@@ -289,6 +293,35 @@ func (p *GitDarPuller) cloneOrOpen(ctx context.Context, workBase, cloneURL, ref 
 	}
 
 	return repo, commitSHA, nil
+}
+
+// resolveRemoteCommit returns the commit a remote branch or tag points at (like
+// git ls-remote), preferring a branch over a tag as resolveRefType does.
+func resolveRemoteCommit(ctx context.Context, cloneURL, ref string) (string, error) {
+	remote := git.NewRemote(memory.NewStorage(), &config.RemoteConfig{
+		Name: "origin",
+		URLs: []string{cloneURL},
+	})
+
+	refs, err := remote.ListContext(ctx, &git.ListOptions{PeelingOption: git.AppendPeeled})
+	if err != nil {
+		return "", fmt.Errorf("couldn't list remote refs for %q: %w", ref, err)
+	}
+
+	// an annotated tag is listed twice: the tag object, and the commit it points at as "<tag>^{}"
+	candidates := []plumbing.ReferenceName{
+		plumbing.NewBranchReferenceName(ref),
+		plumbing.ReferenceName(plumbing.NewTagReferenceName(ref).String() + "^{}"),
+		plumbing.NewTagReferenceName(ref),
+	}
+	for _, name := range candidates {
+		for _, r := range refs {
+			if r.Name() == name && r.Type() == plumbing.HashReference {
+				return r.Hash().String(), nil
+			}
+		}
+	}
+	return "", fmt.Errorf("couldn't find remote ref %q as branch or tag", ref)
 }
 
 // resolveRefType classifies a remote ref as a branch or tag (like git ls-remote).
