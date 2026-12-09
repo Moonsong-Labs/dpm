@@ -141,6 +141,30 @@ func TestGitDarPuller_fetchesOnlyTheDar(t *testing.T) {
 	}
 }
 
+// The trees of a commit are fetched once: a second dar at the same commit only
+// needs its own file, even from a server that stopped serving filtered fetches.
+func TestGitDarPuller_fetchesTreesOncePerCommit(t *testing.T) {
+	repo := newTestRepo(t, true)
+	commit := repo.commit(map[string]string{
+		"dars/first.dar":  "first dar",
+		"dars/second.dar": "second dar",
+	})
+	config := newTestConfig(t)
+	puller := New(config)
+
+	first, err := puller.PullDar(t.Context(), repo.dep(commit.String(), "dars/first.dar"))
+	require.NoError(t, err)
+	requireDar(t, first, "first dar")
+
+	testutil.SetUploadPackConfig(t, repo.cloneURL, "allowFilter = false")
+	dep := repo.dep(commit.String(), "dars/second.dar")
+	second, err := puller.PullDar(t.Context(), dep)
+	require.NoError(t, err)
+
+	requireDar(t, second, "second dar")
+	assert.False(t, repoWasCloned(t, config, dep), "the repository must not be cloned")
+}
+
 func TestGitDarPuller_partialFetchMatchesClone(t *testing.T) {
 	repo := newTestRepo(t, false)
 	commit := repo.commit(map[string]string{"daml/dars/loyalty.dar": "dar contents"})

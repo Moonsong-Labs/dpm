@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"daml.com/x/assistant/pkg/damlpackage"
 	"daml.com/x/assistant/pkg/utils"
@@ -93,12 +94,9 @@ func (p *GitDarPuller) fetchDarOnly(ctx context.Context, dep *damlpackage.Parsed
 		return &PulledGitDar{ResolvedRef: commitSHA, DarFilePath: cachedDar, Digest: digest}, nil
 	}
 
-	// objects are only kept for the duration of the fetch: the commit, its trees and one file
-	objects := memory.NewStorage()
 	commitHash := plumbing.NewHash(commitSHA)
-
-	// the commit and its trees, without any file contents
-	if err := fetchObjects(ctx, cloneURL, objects, []plumbing.Hash{commitHash}, true); err != nil {
+	objects, err := fetchCommitTrees(ctx, cloneURL, commitHash)
+	if err != nil {
 		return nil, err
 	}
 	commit, err := object.GetCommit(objects, commitHash)
@@ -124,10 +122,11 @@ func (p *GitDarPuller) fetchDarOnly(ctx context.Context, dep *damlpackage.Parsed
 	}
 
 	// the file itself, asked for by the blob id recorded in the tree
-	if err := fetchObjects(ctx, cloneURL, objects, []plumbing.Hash{entry.Hash}, false); err != nil {
+	file := memory.NewStorage()
+	if err := fetchObjects(ctx, cloneURL, file, []plumbing.Hash{entry.Hash}, false); err != nil {
 		return nil, err
 	}
-	blob, err := object.GetBlob(objects, entry.Hash)
+	blob, err := object.GetBlob(file, entry.Hash)
 	if err != nil {
 		return nil, fmt.Errorf("couldn't read %q at commit %s: %w", darPath, commitSHA, err)
 	}
@@ -161,6 +160,26 @@ func cachedDarDigest(cachedDar string) (string, bool) {
 	}
 	digest, err := fileDigest(cachedDar)
 	return digest, err == nil
+}
+
+// commitTrees keeps the commit and trees fetched from a repository, by clone URL
+// and commit, so that several dars at one commit fetch them once per run.
+var commitTrees sync.Map // map[string]*memory.Storage
+
+// fetchCommitTrees returns a commit and its trees, without any file contents. The
+// result is shared and must not be written to.
+func fetchCommitTrees(ctx context.Context, cloneURL string, commit plumbing.Hash) (*memory.Storage, error) {
+	key := cloneURL + "\x00" + commit.String()
+	if objects, ok := commitTrees.Load(key); ok {
+		return objects.(*memory.Storage), nil
+	}
+
+	objects := memory.NewStorage()
+	if err := fetchObjects(ctx, cloneURL, objects, []plumbing.Hash{commit}, true); err != nil {
+		return nil, err
+	}
+	shared, _ := commitTrees.LoadOrStore(key, objects)
+	return shared.(*memory.Storage), nil
 }
 
 // errDarNotInTree means the commit has nothing at the dar path.
