@@ -99,8 +99,8 @@ func (p *GitDarPuller) PullDar(ctx context.Context, dep *damlpackage.ParsedDarDe
 
 	_, _ = fmt.Fprintf(os.Stderr, "Resolving git dependency: fetching %s\n", gitparse.DescribeGitFetch(dep.Git))
 
-	if pulled, ok := p.pullDarWithoutClone(ctx, dep); ok {
-		return pulled, nil
+	if pulled, done, err := p.pullDarWithoutClone(ctx, dep); done {
+		return pulled, err
 	}
 
 	cloneURL := dep.Git.CloneURL.String()
@@ -295,8 +295,12 @@ func (p *GitDarPuller) cloneOrOpen(ctx context.Context, workBase, cloneURL, ref 
 	return repo, commitSHA, nil
 }
 
+// errRemoteRefNotFound means the remote was listed and has no such branch or tag.
+var errRemoteRefNotFound = errors.New("couldn't find remote ref")
+
 // resolveRemoteCommit returns the commit a remote branch or tag points at (like
-// git ls-remote), preferring a branch over a tag as resolveRefType does.
+// git ls-remote), preferring a branch over a tag as resolveRefType does. HEAD is
+// the remote's default branch.
 func resolveRemoteCommit(ctx context.Context, cloneURL, ref string) (string, error) {
 	remote := git.NewRemote(memory.NewStorage(), &config.RemoteConfig{
 		Name: "origin",
@@ -307,6 +311,10 @@ func resolveRemoteCommit(ctx context.Context, cloneURL, ref string) (string, err
 	if err != nil {
 		return "", fmt.Errorf("couldn't list remote refs for %q: %w", ref, err)
 	}
+	byName := make(map[plumbing.ReferenceName]*plumbing.Reference, len(refs))
+	for _, r := range refs {
+		byName[r.Name()] = r
+	}
 
 	// an annotated tag is listed twice: the tag object, and the commit it points at as "<tag>^{}"
 	candidates := []plumbing.ReferenceName{
@@ -314,14 +322,19 @@ func resolveRemoteCommit(ctx context.Context, cloneURL, ref string) (string, err
 		plumbing.ReferenceName(plumbing.NewTagReferenceName(ref).String() + "^{}"),
 		plumbing.NewTagReferenceName(ref),
 	}
+	if ref == "HEAD" {
+		candidates = []plumbing.ReferenceName{plumbing.HEAD}
+	}
 	for _, name := range candidates {
-		for _, r := range refs {
-			if r.Name() == name && r.Type() == plumbing.HashReference {
-				return r.Hash().String(), nil
-			}
+		r, ok := byName[name]
+		if ok && r.Type() == plumbing.SymbolicReference {
+			r, ok = byName[r.Target()]
+		}
+		if ok && r.Type() == plumbing.HashReference {
+			return r.Hash().String(), nil
 		}
 	}
-	return "", fmt.Errorf("couldn't find remote ref %q as branch or tag", ref)
+	return "", fmt.Errorf("%w %q as branch or tag", errRemoteRefNotFound, ref)
 }
 
 // resolveRefType classifies a remote ref as a branch or tag (like git ls-remote).

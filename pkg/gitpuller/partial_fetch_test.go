@@ -1,6 +1,7 @@
 package gitpuller
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,10 +17,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// partialFetchConfig makes git upload-pack serve what a hosting service serves:
-// filtered fetches, and objects asked for by id.
-const partialFetchConfig = "\n[uploadpack]\n\tallowFilter = true\n\tallowAnySHA1InWant = true\n"
-
 type testRepo struct {
 	t        *testing.T
 	dir      string
@@ -27,6 +24,8 @@ type testRepo struct {
 	cloneURL string
 }
 
+// newTestRepo creates an empty local repository. With partialFetch it serves
+// filtered fetches and objects by id, as a git hosting service does.
 func newTestRepo(t *testing.T, partialFetch bool) *testRepo {
 	t.Helper()
 	t.Setenv("DPM_TEST_ALLOW_FILE_GIT", "true")
@@ -36,26 +35,9 @@ func newTestRepo(t *testing.T, partialFetch bool) *testRepo {
 	require.NoError(t, err)
 	r := &testRepo{t: t, dir: dir, repo: repo, cloneURL: testutil.FileCloneURL(dir)}
 	if partialFetch {
-		r.allowPartialFetch()
+		testutil.AllowPartialFetch(t, r.cloneURL)
 	}
 	return r
-}
-
-func (r *testRepo) allowPartialFetch() {
-	r.t.Helper()
-	f, err := os.OpenFile(filepath.Join(r.dir, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0o644)
-	require.NoError(r.t, err)
-	_, err = f.WriteString(partialFetchConfig)
-	require.NoError(r.t, err)
-	require.NoError(r.t, f.Close())
-}
-
-func (r *testRepo) denyPartialFetch() {
-	r.t.Helper()
-	configPath := filepath.Join(r.dir, ".git", "config")
-	contents, err := os.ReadFile(configPath)
-	require.NoError(r.t, err)
-	require.NoError(r.t, os.WriteFile(configPath, []byte(strings.ReplaceAll(string(contents), partialFetchConfig, "")), 0o644))
 }
 
 // commit writes files (repo-relative path to contents), commits them and moves main there.
@@ -109,6 +91,13 @@ func requireDar(t *testing.T, pulled *PulledGitDar, contents string) {
 	assert.Equal(t, pulled.Digest, digest)
 }
 
+func requireNothingCached(t *testing.T, config *assistantconfig.Config, dep *damlpackage.ParsedDarDependency, commit plumbing.Hash) {
+	t.Helper()
+	cachedDar, err := config.CachePathForGitDependency(dep.Git.CloneURL, dep.Git.DarPath, commit.String())
+	require.NoError(t, err)
+	assert.NoFileExists(t, cachedDar)
+}
+
 func TestGitDarPuller_fetchesOnlyTheDar(t *testing.T) {
 	repo := newTestRepo(t, true)
 	first := repo.commit(map[string]string{
@@ -129,6 +118,7 @@ func TestGitDarPuller_fetchesOnlyTheDar(t *testing.T) {
 		commit              plumbing.Hash
 	}{
 		{"branch", "main", "second dar", second},
+		{"default branch", "HEAD", "second dar", second},
 		{"commit that is not a branch tip", first.String(), "first dar", first},
 		{"lightweight tag", "v1", "first dar", first},
 		{"annotated tag", "v1-annotated", "first dar", first},
@@ -152,22 +142,23 @@ func TestGitDarPuller_fetchesOnlyTheDar(t *testing.T) {
 }
 
 func TestGitDarPuller_partialFetchMatchesClone(t *testing.T) {
-	repo := newTestRepo(t, true)
-	repo.commit(map[string]string{"daml/dars/loyalty.dar": "dar contents"})
+	repo := newTestRepo(t, false)
+	commit := repo.commit(map[string]string{"daml/dars/loyalty.dar": "dar contents"})
 	dep := repo.dep("main", "daml/dars/loyalty.dar")
 
-	partialConfig := newTestConfig(t)
-	partial, err := PullGitDar(t.Context(), partialConfig, dep)
-	require.NoError(t, err)
-	require.False(t, repoWasCloned(t, partialConfig, dep))
-
-	repo.denyPartialFetch()
 	cloneConfig := newTestConfig(t)
 	cloned, err := PullGitDar(t.Context(), cloneConfig, dep)
 	require.NoError(t, err)
 	require.True(t, repoWasCloned(t, cloneConfig, dep))
 
+	testutil.AllowPartialFetch(t, repo.cloneURL)
+	partialConfig := newTestConfig(t)
+	partial, err := PullGitDar(t.Context(), partialConfig, dep)
+	require.NoError(t, err)
+	require.False(t, repoWasCloned(t, partialConfig, dep))
+
 	assert.Equal(t, cloned.Pulled.Digest, partial.Pulled.Digest)
+	assert.Equal(t, commit.String(), partial.Pulled.ResolvedRef)
 	assert.Equal(t, cloned.Pulled.ResolvedRef, partial.Pulled.ResolvedRef)
 	assert.Equal(t, cloned.Pinned.Git.Ref, partial.Pinned.Git.Ref)
 
@@ -178,18 +169,33 @@ func TestGitDarPuller_partialFetchMatchesClone(t *testing.T) {
 	assert.Equal(t, cloneRel, partialRel)
 }
 
-func TestGitDarPuller_clonesWhenServerHasNoPartialFetch(t *testing.T) {
-	repo := newTestRepo(t, false)
-	commit := repo.commit(map[string]string{"loyalty.dar": "dar contents"})
-	config := newTestConfig(t)
-	dep := repo.dep("main", "loyalty.dar")
+func TestGitDarPuller_clonesWhenPartialFetchIsNotServed(t *testing.T) {
+	cases := []struct {
+		name     string
+		settings []string
+	}{
+		{"no filter support", nil},
+		// the commit and its trees are served, the request for the file is refused
+		{"objects by id refused", []string{"allowFilter = true"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := newTestRepo(t, false)
+			if tc.settings != nil {
+				testutil.SetUploadPackConfig(t, repo.cloneURL, tc.settings...)
+			}
+			commit := repo.commit(map[string]string{"loyalty.dar": "dar contents"})
+			config := newTestConfig(t)
+			dep := repo.dep("main", "loyalty.dar")
 
-	pulled, err := New(config).PullDar(t.Context(), dep)
-	require.NoError(t, err)
+			pulled, err := New(config).PullDar(t.Context(), dep)
+			require.NoError(t, err)
 
-	assert.Equal(t, commit.String(), pulled.ResolvedRef)
-	requireDar(t, pulled, "dar contents")
-	assert.True(t, repoWasCloned(t, config, dep))
+			assert.Equal(t, commit.String(), pulled.ResolvedRef)
+			requireDar(t, pulled, "dar contents")
+			assert.True(t, repoWasCloned(t, config, dep))
+		})
+	}
 }
 
 func TestGitDarPuller_partialFetchRefetchesTamperedDar(t *testing.T) {
@@ -209,33 +215,50 @@ func TestGitDarPuller_partialFetchRefetchesTamperedDar(t *testing.T) {
 	assert.False(t, repoWasCloned(t, config, dep))
 }
 
-// The clone decides what to say about a path that isn't a usable file, so its
-// errors stay the same on a server that supports partial fetch.
-func TestGitDarPuller_partialFetchLeavesBadPathsToClone(t *testing.T) {
+// The trees of the commit say whether the dar path is usable, so these fail
+// without cloning the repository.
+func TestGitDarPuller_partialFetchRejectsUnusablePaths(t *testing.T) {
 	repo := newTestRepo(t, true)
-	repo.commit(map[string]string{
+	commit := repo.commit(map[string]string{
 		"dars.dar/loyalty.dar": "dar contents",
 		"empty.dar":            "",
 	})
 
 	cases := []struct {
-		name, darPath, expected string
+		name, ref, darPath, expected string
 	}{
-		{"missing file", "dars.dar/missing.dar", "missing.dar"},
-		{"directory", "dars.dar", "is a directory"},
-		{"empty file", "empty.dar", "is empty"},
+		{"missing file", "main", "dars.dar/missing.dar", "not found at commit " + commit.String()},
+		{"missing directory", "main", "missing/loyalty.dar", "not found at commit " + commit.String()},
+		{"path through a file", "main", "empty.dar/loyalty.dar", "not found at commit " + commit.String()},
+		{"directory", "main", "dars.dar", "is a directory, expected a .dar file"},
+		{"empty file", "main", "empty.dar", "is empty"},
+		{"missing ref", "no-such-ref", "dars.dar/loyalty.dar", `couldn't find remote ref "no-such-ref" as branch or tag`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			config := newTestConfig(t)
-			dep := repo.dep("main", tc.darPath)
+			dep := repo.dep(tc.ref, tc.darPath)
 
 			_, err := New(config).PullDar(t.Context(), dep)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.expected)
-			assert.True(t, repoWasCloned(t, config, dep))
+			assert.False(t, repoWasCloned(t, config, dep), "the repository must not be cloned")
+			requireNothingCached(t, config, dep, commit)
 		})
 	}
+}
+
+// A checkout on a case-insensitive filesystem finds a path that only differs in
+// case, so that decision stays with the clone.
+func TestGitDarPuller_partialFetchLeavesCaseMismatchToClone(t *testing.T) {
+	repo := newTestRepo(t, true)
+	repo.commit(map[string]string{"dars/loyalty.dar": "dar contents"})
+	config := newTestConfig(t)
+	dep := repo.dep("main", "DARS/loyalty.dar")
+
+	_, _ = New(config).PullDar(t.Context(), dep)
+
+	assert.True(t, repoWasCloned(t, config, dep))
 }
 
 func TestGitDarPuller_partialFetchLeavesSymlinksToClone(t *testing.T) {
@@ -250,11 +273,44 @@ func TestGitDarPuller_partialFetchLeavesSymlinksToClone(t *testing.T) {
 	repo.commit(map[string]string{"README.md": "readme"})
 
 	config := newTestConfig(t)
-	_, err = New(config).PullDar(t.Context(), repo.dep("main", "loyalty.dar"))
+	dep := repo.dep("main", "loyalty.dar")
+	_, err = New(config).PullDar(t.Context(), dep)
 	require.Error(t, err)
 	assert.True(t,
 		strings.Contains(err.Error(), "symlink points outside the repository") ||
 			strings.Contains(err.Error(), "failed to resolve symlink"),
 		"expected symlink rejection, got: %v", err,
 	)
+	assert.True(t, repoWasCloned(t, config, dep))
+}
+
+func TestGitDarPuller_partialFetchStopsWhenCancelled(t *testing.T) {
+	repo := newTestRepo(t, true)
+	commit := repo.commit(map[string]string{"loyalty.dar": "dar contents"})
+	config := newTestConfig(t)
+	dep := repo.dep(commit.String(), "loyalty.dar")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := New(config).PullDar(ctx, dep)
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.False(t, repoWasCloned(t, config, dep), "the repository must not be cloned")
+	requireNothingCached(t, config, dep, commit)
+}
+
+// A repository that can't send the file fails the partial fetch and then the
+// clone: the error is reported and nothing is cached.
+func TestGitDarPuller_partialFetchWithMissingObject(t *testing.T) {
+	repo := newTestRepo(t, true)
+	commit := repo.commit(map[string]string{"loyalty.dar": "dar contents"})
+	blob := plumbing.ComputeHash(plumbing.BlobObject, []byte("dar contents")).String()
+	require.NoError(t, os.Remove(filepath.Join(repo.dir, ".git", "objects", blob[:2], blob[2:])))
+
+	config := newTestConfig(t)
+	dep := repo.dep(commit.String(), "loyalty.dar")
+	_, err := New(config).PullDar(t.Context(), dep)
+
+	require.Error(t, err)
+	requireNothingCached(t, config, dep, commit)
 }
