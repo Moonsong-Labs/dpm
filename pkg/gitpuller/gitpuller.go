@@ -2,11 +2,8 @@ package gitpuller
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,26 +43,10 @@ func New(config *assistantconfig.Config) *GitDarPuller {
 	return &GitDarPuller{config: config}
 }
 
-// DarIsCached reports whether the local cache already contains the .dar for this dependency.
+// DarIsCached reports whether the local cache already contains the .dar for this
+// dependency and it matches the digest recorded when it was cached.
 func DarIsCached(config *assistantconfig.Config, dep *damlpackage.ParsedDarDependency) bool {
-	if config == nil || dep == nil || dep.Git.CloneURL == nil {
-		return false
-	}
-	var cachedPath string
-	var err error
-	if dep.Git.Release {
-		cachedPath, err = config.CachePathForGitRelease(dep.Git.CloneURL, dep.Git.Ref, dep.Git.DarPath)
-	} else {
-		cachedPath, err = config.CachePathForGitDependency(dep.Git.CloneURL, dep.Git.DarPath, dep.Git.Ref)
-	}
-	if err != nil {
-		return false
-	}
-	info, err := os.Stat(cachedPath)
-	if err != nil {
-		return false
-	}
-	return info.Mode().IsRegular() && info.Size() > 0
+	return CheckCachedDar(config, dep) == nil
 }
 
 // PullGitDarResult holds the outcome of resolving a git dependency.
@@ -107,11 +88,7 @@ func (p *GitDarPuller) PullDar(ctx context.Context, dep *damlpackage.ParsedDarDe
 		if err != nil {
 			return nil, err
 		}
-		if DarIsCached(p.config, dep) {
-			digest, err := fileDigest(cachedDar)
-			if err != nil {
-				return nil, err
-			}
+		if digest, ok := reuseCachedDar(cachedDar); ok {
 			return &PulledGitDar{
 				ResolvedRef: dep.Git.Ref,
 				DarFilePath: cachedDar,
@@ -180,16 +157,9 @@ func (p *GitDarPuller) PullDar(ctx context.Context, dep *damlpackage.ParsedDarDe
 	if err != nil {
 		return nil, err
 	}
-	if err := utils.EnsureDirs(filepath.Dir(cachedDar)); err != nil {
-		return nil, err
-	}
-	if err := utils.AtomicCopyFile(sourceDar, cachedDar); err != nil {
-		return nil, fmt.Errorf("failed to cache dar from git: %w", err)
-	}
-
-	digest, err := fileDigest(cachedDar)
+	digest, err := storeDarFile(cachedDar, sourceDar)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to cache dar from git: %w", err)
 	}
 
 	return &PulledGitDar{
@@ -216,11 +186,7 @@ func (p *GitDarPuller) pullReleaseDar(ctx context.Context, dep *damlpackage.Pars
 		return nil, err
 	}
 
-	if DarIsCached(p.config, dep) {
-		digest, err := fileDigest(cachedDar)
-		if err != nil {
-			return nil, err
-		}
+	if digest, ok := reuseCachedDar(cachedDar); ok {
 		return &PulledGitDar{
 			ResolvedRef: dep.Git.Ref,
 			DarFilePath: cachedDar,
@@ -228,17 +194,17 @@ func (p *GitDarPuller) pullReleaseDar(ctx context.Context, dep *damlpackage.Pars
 		}, nil
 	}
 
-	darPath, err := githubrelease.DownloadAsset(ctx, dep.Git.CloneURL, dep.Git.Ref, asset, filepath.Dir(cachedDar))
+	downloadDir, err := os.MkdirTemp(filepath.Dir(cachedDar), ".download-*")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(downloadDir) }()
+
+	darPath, err := githubrelease.DownloadAsset(ctx, dep.Git.CloneURL, dep.Git.Ref, asset, downloadDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to download release asset %q (release %q): %w", asset, dep.Git.Ref, err)
 	}
-	if darPath != cachedDar {
-		if err := utils.AtomicCopyFile(darPath, cachedDar); err != nil {
-			return nil, err
-		}
-	}
-
-	digest, err := fileDigest(cachedDar)
+	digest, err := storeDarFile(cachedDar, darPath)
 	if err != nil {
 		return nil, err
 	}
@@ -487,18 +453,4 @@ func checkoutCommit(repo *git.Repository, commitSHA string) error {
 	}
 	hash := plumbing.NewHash(commitSHA)
 	return worktree.Checkout(&git.CheckoutOptions{Hash: hash, Force: true})
-}
-
-func fileDigest(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = f.Close() }()
-
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
 }

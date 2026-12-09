@@ -2,11 +2,16 @@ package packagelock
 
 import (
 	"context"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"daml.com/x/assistant/pkg/assistantconfig"
 	"daml.com/x/assistant/pkg/damlpackage"
 	"daml.com/x/assistant/pkg/gitparse"
+	"daml.com/x/assistant/pkg/gitpuller"
+	"daml.com/x/assistant/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -167,6 +172,81 @@ func TestResolveGitDar_rejectsAmbiguousPinBeforeFetch(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "pin each ref to a commit SHA in daml.yaml")
 	assert.Equal(t, "main", main.Git.Ref)
+}
+
+func TestVerifyGitDigests(t *testing.T) {
+	darPath := filepath.Join(t.TempDir(), "foo.dar")
+	require.NoError(t, os.WriteFile(darPath, []byte("dar contents"), 0o644))
+	digest, err := gitpuller.FileDigest(darPath)
+	require.NoError(t, err)
+
+	locked := lockedDar(t, fooLine, shaMain)
+	locked.Path = darPath
+	locked.Digest = digest
+	lock := &PackageLock{Dars: []*Dar{
+		{URI: gitDep(t, fooLine).FullUrl, Path: "builtin-or-oci-are-not-checked"},
+		lockedDar(t, barLine, shaMain), // no digest recorded
+		locked,
+	}}
+	require.NoError(t, lock.VerifyGitDigests())
+
+	require.NoError(t, os.WriteFile(darPath, []byte("tampered"), 0o644))
+	tampered, err := gitpuller.FileDigest(darPath)
+	require.NoError(t, err)
+
+	err = lock.VerifyGitDigests()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "foo.dar")
+	assert.Contains(t, err.Error(), digest)
+	assert.Contains(t, err.Error(), tampered)
+	assert.Contains(t, err.Error(), "dpm install package")
+
+	require.NoError(t, os.Remove(darPath))
+	err = lock.VerifyGitDigests()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "dpm install package")
+}
+
+func TestResolveGitDar_checksLockedDigest(t *testing.T) {
+	t.Setenv("DPM_TEST_ALLOW_FILE_GIT", "true")
+
+	const darContents = "fake dar contents"
+	cloneURL := testutil.InitGitRepo(t, "packages/foo.dar", []byte(darContents))
+	main := gitDep(t, "git:"+cloneURL+"#main?path=packages/foo.dar")
+
+	config, err := assistantconfig.GetWithCustomDamlHome(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, config.EnsureDirs())
+	locker := New(config, Regular)
+
+	first := gitDar(main)
+	require.NoError(t, locker.resolveGitDar(t.Context(), first, newGitPinReuse()))
+	require.True(t, strings.HasPrefix(first.Digest, "sha256:"))
+	lock := &PackageLock{Dars: []*Dar{first}}
+
+	t.Run("replaces a cached dar that differs from the lock", func(t *testing.T) {
+		_, err := gitpuller.StoreDar(first.Path, strings.NewReader("tampered"))
+		require.NoError(t, err)
+
+		again := gitDar(main)
+		require.NoError(t, locker.resolveGitDar(t.Context(), again, gitPinReuseFrom(lock, []*Dar{again})))
+		assert.Equal(t, first.Digest, again.Digest)
+		got, err := os.ReadFile(again.Path)
+		require.NoError(t, err)
+		assert.Equal(t, darContents, string(got))
+	})
+
+	t.Run("fails when the fetched dar differs from the lock", func(t *testing.T) {
+		wrong := "sha256:" + strings.Repeat("0", 64)
+		stale := &PackageLock{Dars: []*Dar{{URI: first.URI, Path: first.Path, Digest: wrong}}}
+
+		again := gitDar(main)
+		err := locker.resolveGitDar(t.Context(), again, gitPinReuseFrom(stale, []*Dar{again}))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "packages/foo.dar")
+		assert.Contains(t, err.Error(), wrong)
+		assert.Contains(t, err.Error(), first.Digest)
+	})
 }
 
 func gitPinReuseFrom(lock *PackageLock, expected []*Dar) gitPinReuse {

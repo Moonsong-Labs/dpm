@@ -86,7 +86,7 @@ func requireDar(t *testing.T, pulled *PulledGitDar, contents string) {
 	got, err := os.ReadFile(pulled.DarFilePath)
 	require.NoError(t, err)
 	assert.Equal(t, contents, string(got))
-	digest, err := fileDigest(pulled.DarFilePath)
+	digest, err := verifyCachedDar(pulled.DarFilePath)
 	require.NoError(t, err)
 	assert.Equal(t, pulled.Digest, digest)
 }
@@ -220,6 +220,23 @@ func TestGitDarPuller_clonesWhenPartialFetchIsNotServed(t *testing.T) {
 			assert.True(t, repoWasCloned(t, config, dep))
 		})
 	}
+}
+
+func TestGitDarPuller_partialFetchRefetchesTamperedDar(t *testing.T) {
+	repo := newTestRepo(t, true)
+	commit := repo.commit(map[string]string{"loyalty.dar": "dar contents"})
+	config := newTestConfig(t)
+	dep := repo.dep(commit.String(), "loyalty.dar")
+
+	pulled, err := New(config).PullDar(t.Context(), dep)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(pulled.DarFilePath, []byte("tampered"), 0o644))
+
+	pulledAgain, err := New(config).PullDar(t.Context(), dep)
+	require.NoError(t, err)
+
+	requireDar(t, pulledAgain, "dar contents")
+	assert.False(t, repoWasCloned(t, config, dep))
 }
 
 // The trees of the commit say whether the dar path is usable, so these fail

@@ -12,7 +12,6 @@ import (
 	"sync"
 
 	"daml.com/x/assistant/pkg/damlpackage"
-	"daml.com/x/assistant/pkg/utils"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/format/packfile"
@@ -90,7 +89,7 @@ func (p *GitDarPuller) fetchDarOnly(ctx context.Context, dep *damlpackage.Parsed
 	if err != nil {
 		return nil, err
 	}
-	if digest, ok := cachedDarDigest(cachedDar); ok {
+	if digest, ok := reuseCachedDar(cachedDar); ok {
 		return &PulledGitDar{ResolvedRef: commitSHA, DarFilePath: cachedDar, Digest: digest}, nil
 	}
 
@@ -142,24 +141,11 @@ func (p *GitDarPuller) fetchDarOnly(ctx context.Context, dep *damlpackage.Parsed
 	}
 	defer func() { _ = contents.Close() }()
 
-	if err := utils.AtomicWriteFile(cachedDar, contents); err != nil {
+	digest, err := StoreDar(cachedDar, contents)
+	if err != nil {
 		return nil, fmt.Errorf("failed to cache dar from git: %w", err)
 	}
-	digest, err := fileDigest(cachedDar)
-	if err != nil {
-		return nil, err
-	}
 	return &PulledGitDar{ResolvedRef: commitSHA, DarFilePath: cachedDar, Digest: digest}, nil
-}
-
-// cachedDarDigest returns the digest of a non-empty .dar that is already cached.
-func cachedDarDigest(cachedDar string) (string, bool) {
-	info, err := os.Stat(cachedDar)
-	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-		return "", false
-	}
-	digest, err := fileDigest(cachedDar)
-	return digest, err == nil
 }
 
 // commitTrees keeps the commit and trees fetched from a repository, by clone URL
