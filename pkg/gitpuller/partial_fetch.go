@@ -46,8 +46,8 @@ func conclusivef(format string, args ...any) error {
 // false whenever the caller has to clone: a server without partial fetch support,
 // a failed request, or a path the clone has to judge (a symlink, a submodule, or
 // a name that only differs in case).
-func (p *GitDarPuller) pullDarWithoutClone(ctx context.Context, dep *damlpackage.ParsedDarDependency) (pulled *PulledGitDar, done bool, err error) {
-	pulled, err = p.fetchDarOnly(ctx, dep)
+func (p *GitDarPuller) pullDarWithoutClone(ctx context.Context, dep *damlpackage.ParsedDarDependency, refetch bool) (pulled *PulledGitDar, done bool, err error) {
+	pulled, err = p.fetchDarOnly(ctx, dep, refetch)
 	if err == nil {
 		return pulled, true, nil
 	}
@@ -65,7 +65,7 @@ func (p *GitDarPuller) pullDarWithoutClone(ctx context.Context, dep *damlpackage
 	return nil, false, nil
 }
 
-func (p *GitDarPuller) fetchDarOnly(ctx context.Context, dep *damlpackage.ParsedDarDependency) (*PulledGitDar, error) {
+func (p *GitDarPuller) fetchDarOnly(ctx context.Context, dep *damlpackage.ParsedDarDependency, refetch bool) (*PulledGitDar, error) {
 	cloneURL := dep.Git.CloneURL.String()
 
 	darPath := path.Clean(filepath.ToSlash(dep.Git.DarPath))
@@ -74,7 +74,8 @@ func (p *GitDarPuller) fetchDarOnly(ctx context.Context, dep *damlpackage.Parsed
 	}
 
 	commitSHA := dep.Git.Ref
-	if !plumbing.IsHash(commitSHA) {
+	pinned := plumbing.IsHash(commitSHA)
+	if !pinned {
 		var err error
 		commitSHA, err = resolveRemoteCommit(ctx, cloneURL, dep.Git.Ref)
 		if errors.Is(err, errRemoteRefNotFound) {
@@ -89,8 +90,11 @@ func (p *GitDarPuller) fetchDarOnly(ctx context.Context, dep *damlpackage.Parsed
 	if err != nil {
 		return nil, err
 	}
-	if digest, ok := reuseCachedDar(cachedDar); ok {
-		return &PulledGitDar{ResolvedRef: commitSHA, DarFilePath: cachedDar, Digest: digest}, nil
+	// the caller has already looked for the cached copy of a pinned commit
+	if !pinned && !refetch {
+		if digest, ok := reuseCachedDar(cachedDar); ok {
+			return &PulledGitDar{ResolvedRef: commitSHA, DarFilePath: cachedDar, Digest: digest}, nil
+		}
 	}
 
 	commitHash := plumbing.NewHash(commitSHA)

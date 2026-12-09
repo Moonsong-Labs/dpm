@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"daml.com/x/assistant/pkg/assistantconfig"
@@ -26,15 +27,34 @@ var (
 	ErrCachedDarUnverified = errors.New("cached dar failed verification")
 )
 
-// StoreDar atomically writes r to cachedDar and records its digest next to it.
-// Every .dar entering the git cache goes through here.
+// StoreDar writes r to cachedDar and records its digest next to it. Every .dar
+// entering the git cache goes through here. The digest is published before the
+// .dar, so a reader that takes no lock never finds a new .dar next to the digest
+// of an older one.
 func StoreDar(cachedDar string, r io.Reader) (string, error) {
-	h := sha256.New()
-	if err := utils.AtomicWriteFile(cachedDar, io.TeeReader(r, h)); err != nil {
+	if err := utils.EnsureDirs(filepath.Dir(cachedDar)); err != nil {
 		return "", err
 	}
+	staged, err := os.CreateTemp(filepath.Dir(cachedDar), ".staged-*")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = os.Remove(staged.Name()) }()
+
+	h := sha256.New()
+	_, err = io.Copy(io.MultiWriter(staged, h), r)
+	if closeErr := staged.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return "", err
+	}
+
 	digest := "sha256:" + hex.EncodeToString(h.Sum(nil))
 	if err := utils.AtomicWriteFile(cachedDar+digestFileSuffix, strings.NewReader(digest+"\n")); err != nil {
+		return "", err
+	}
+	if err := utils.AtomicCopyFile(staged.Name(), cachedDar); err != nil {
 		return "", err
 	}
 	return digest, nil
@@ -70,11 +90,6 @@ func verifyCachedDar(cachedDar string) (string, error) {
 	return digest, nil
 }
 
-func discardCachedDar(cachedDar string) {
-	_ = os.Remove(cachedDar)
-	_ = os.Remove(cachedDar + digestFileSuffix)
-}
-
 func cachedDarPath(config *assistantconfig.Config, dep *damlpackage.ParsedDarDependency) (string, error) {
 	if config == nil || dep == nil || dep.Git.CloneURL == nil {
 		return "", ErrDarNotCached
@@ -98,32 +113,32 @@ func CheckCachedDar(config *assistantconfig.Config, dep *damlpackage.ParsedDarDe
 }
 
 // reuseCachedDar returns the digest of a verified cached .dar. An unverified one is
-// reported and discarded so that the caller fetches it again.
+// reported and left in place: the caller fetches it again, and StoreDar replaces it
+// once the new copy has arrived.
 func reuseCachedDar(cachedDar string) (string, bool) {
 	digest, err := verifyCachedDar(cachedDar)
 	if err == nil {
 		return digest, true
 	}
 	if errors.Is(err, ErrCachedDarUnverified) {
-		_, _ = fmt.Fprintf(os.Stderr, "Discarding cached dar: %v\n", err)
-		discardCachedDar(cachedDar)
+		_, _ = fmt.Fprintf(os.Stderr, "Fetching cached dar again: %v\n", err)
 	}
 	return "", false
 }
 
 // PullDarExpecting pulls the dar and checks it against expectedDigest (for example the
-// digest recorded in dpm.lock). On a mismatch the cached copy is discarded and fetched
-// once more before failing. An empty expectedDigest skips the check.
+// digest recorded in dpm.lock). On a mismatch the dar is fetched once more before
+// failing; the cached copy stays until a new one replaces it. An empty expectedDigest
+// skips the check.
 func (p *GitDarPuller) PullDarExpecting(ctx context.Context, dep *damlpackage.ParsedDarDependency, expectedDigest string) (*PulledGitDar, error) {
 	pulled, err := p.PullDar(ctx, dep)
 	if err != nil || expectedDigest == "" || pulled.Digest == expectedDigest {
 		return pulled, err
 	}
 
-	_, _ = fmt.Fprintf(os.Stderr, "Discarding cached dar: %s has digest %s, expected %s\n", pulled.DarFilePath, pulled.Digest, expectedDigest)
-	discardCachedDar(pulled.DarFilePath)
+	_, _ = fmt.Fprintf(os.Stderr, "Fetching cached dar again: %s has digest %s, expected %s\n", pulled.DarFilePath, pulled.Digest, expectedDigest)
 
-	pulled, err = p.PullDar(ctx, dep)
+	pulled, err = p.pullDar(ctx, dep, true)
 	if err != nil {
 		return nil, err
 	}

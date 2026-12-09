@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,6 +20,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/storage/memory"
 	"github.com/gofrs/flock"
 )
@@ -75,49 +78,56 @@ func PullGitDar(ctx context.Context, config *assistantconfig.Config, dep *damlpa
 }
 
 func (p *GitDarPuller) PullDar(ctx context.Context, dep *damlpackage.ParsedDarDependency) (*PulledGitDar, error) {
+	return p.pullDar(ctx, dep, false)
+}
+
+// pullDar caches the .dar of a git dependency. With refetch it is fetched even if
+// the cache already holds a verified copy. The check of the cached copy, the fetch
+// and the store all happen under the lock of the repository, so that concurrent
+// dpm runs neither fetch the same .dar twice nor replace each other's copy.
+func (p *GitDarPuller) pullDar(ctx context.Context, dep *damlpackage.ParsedDarDependency, refetch bool) (*PulledGitDar, error) {
 	if dep == nil || dep.Git.CloneURL == nil {
 		return nil, fmt.Errorf("invalid git dependency: missing clone URL")
 	}
 	if dep.Git.Release {
 		_, _ = fmt.Fprintf(os.Stderr, "Resolving git release: downloading %s\n", gitparse.DescribeGitFetch(dep.Git))
-		return p.pullReleaseDar(ctx, dep)
+		return p.pullReleaseDar(ctx, dep, refetch)
 	}
 
+	pinnedDar := ""
 	if !gitparse.GitRefIsMutable(dep.Git.Ref) {
-		cachedDar, err := p.config.CachePathForGitDependency(dep.Git.CloneURL, dep.Git.DarPath, dep.Git.Ref)
+		var err error
+		pinnedDar, err = p.config.CachePathForGitDependency(dep.Git.CloneURL, dep.Git.DarPath, dep.Git.Ref)
 		if err != nil {
 			return nil, err
 		}
-		if digest, ok := reuseCachedDar(cachedDar); ok {
-			return &PulledGitDar{
-				ResolvedRef: dep.Git.Ref,
-				DarFilePath: cachedDar,
-				Digest:      digest,
-			}, nil
+		if !refetch {
+			// a verified copy needs no lock
+			if digest, err := verifyCachedDar(pinnedDar); err == nil {
+				return &PulledGitDar{ResolvedRef: dep.Git.Ref, DarFilePath: pinnedDar, Digest: digest}, nil
+			}
 		}
 	}
 
 	_, _ = fmt.Fprintf(os.Stderr, "Resolving git dependency: fetching %s\n", gitparse.DescribeGitFetch(dep.Git))
 
-	if pulled, done, err := p.pullDarWithoutClone(ctx, dep); done {
-		return pulled, err
-	}
-
 	cloneURL := dep.Git.CloneURL.String()
-	workBase, err := p.config.GitWorkPathForRepo(dep.Git.CloneURL)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := utils.EnsureDirs(workBase); err != nil {
-		return nil, err
-	}
-
-	unlock, err := lockRepo(ctx, workBase)
+	unlock, workBase, err := p.lockRepoOf(ctx, dep)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+
+	if pinnedDar != "" && !refetch {
+		// another dpm may have stored the dar while this one waited for the lock
+		if digest, ok := reuseCachedDar(pinnedDar); ok {
+			return &PulledGitDar{ResolvedRef: dep.Git.Ref, DarFilePath: pinnedDar, Digest: digest}, nil
+		}
+	}
+
+	if pulled, done, err := p.pullDarWithoutClone(ctx, dep, refetch); done {
+		return pulled, err
+	}
 
 	repo, commitSHA, err := p.cloneOrOpen(ctx, workBase, cloneURL, dep.Git.Ref)
 	if err != nil {
@@ -134,6 +144,9 @@ func (p *GitDarPuller) PullDar(ctx context.Context, dep *damlpackage.ParsedDarDe
 		return nil, fmt.Errorf("git dependency %q: %w", dep.Git.DarPath, err)
 	}
 	if err := damlpackage.RejectSymlinkOutsideRoot(worktree.Filesystem.Root(), sourceDar); err != nil {
+		return nil, fmt.Errorf("git dependency %q: %w", dep.Git.DarPath, err)
+	}
+	if err := restoreWorktreeDar(repo, commitSHA, dep.Git.DarPath, sourceDar); err != nil {
 		return nil, fmt.Errorf("git dependency %q: %w", dep.Git.DarPath, err)
 	}
 	info, err := os.Stat(sourceDar)
@@ -169,7 +182,7 @@ func (p *GitDarPuller) PullDar(ctx context.Context, dep *damlpackage.ParsedDarDe
 	}, nil
 }
 
-func (p *GitDarPuller) pullReleaseDar(ctx context.Context, dep *damlpackage.ParsedDarDependency) (*PulledGitDar, error) {
+func (p *GitDarPuller) pullReleaseDar(ctx context.Context, dep *damlpackage.ParsedDarDependency, refetch bool) (*PulledGitDar, error) {
 	asset := strings.TrimSpace(dep.Git.DarPath)
 	if asset == "" {
 		return nil, fmt.Errorf(
@@ -186,12 +199,24 @@ func (p *GitDarPuller) pullReleaseDar(ctx context.Context, dep *damlpackage.Pars
 		return nil, err
 	}
 
-	if digest, ok := reuseCachedDar(cachedDar); ok {
-		return &PulledGitDar{
-			ResolvedRef: dep.Git.Ref,
-			DarFilePath: cachedDar,
-			Digest:      digest,
-		}, nil
+	if !refetch {
+		// a verified copy needs no lock
+		if digest, err := verifyCachedDar(cachedDar); err == nil {
+			return &PulledGitDar{ResolvedRef: dep.Git.Ref, DarFilePath: cachedDar, Digest: digest}, nil
+		}
+	}
+
+	unlock, _, err := p.lockRepoOf(ctx, dep)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	if !refetch {
+		// another dpm may have stored the dar while this one waited for the lock
+		if digest, ok := reuseCachedDar(cachedDar); ok {
+			return &PulledGitDar{ResolvedRef: dep.Git.Ref, DarFilePath: cachedDar, Digest: digest}, nil
+		}
 	}
 
 	downloadDir, err := os.MkdirTemp(filepath.Dir(cachedDar), ".download-*")
@@ -214,6 +239,20 @@ func (p *GitDarPuller) pullReleaseDar(ctx context.Context, dep *damlpackage.Pars
 		DarFilePath: cachedDar,
 		Digest:      digest,
 	}, nil
+}
+
+// lockRepoOf locks the work directory of the dependency's repository, which also
+// guards its cached dars, and returns that directory.
+func (p *GitDarPuller) lockRepoOf(ctx context.Context, dep *damlpackage.ParsedDarDependency) (unlock func(), workBase string, err error) {
+	workBase, err = p.config.GitWorkPathForRepo(dep.Git.CloneURL)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := utils.EnsureDirs(workBase); err != nil {
+		return nil, "", err
+	}
+	unlock, err = lockRepo(ctx, workBase)
+	return unlock, workBase, err
 }
 
 // lockRepo exclusively locks the shared clone directory until the returned
@@ -444,6 +483,71 @@ func resolveCommit(repo *git.Repository, ref string) (string, error) {
 		return "", fmt.Errorf("couldn't resolve ref %q: %w", ref, err)
 	}
 	return hash.String(), nil
+}
+
+// restoreWorktreeDar makes sure the checked-out file is the blob that the commit
+// records at darPath. go-git tells whether a file changed from its size and
+// modification time, so a checkout can leave altered contents in place; such a
+// file is removed and checked out again. A path that the commit doesn't record as
+// a regular file (a symlink, or a name that only differs in case) can't be
+// compared and is left as it is.
+func restoreWorktreeDar(repo *git.Repository, commitSHA, darPath, sourceDar string) error {
+	commit, err := repo.CommitObject(plumbing.NewHash(commitSHA))
+	if err != nil {
+		return err
+	}
+	tree, err := commit.Tree()
+	if err != nil {
+		return err
+	}
+	entry, err := tree.FindEntry(path.Clean(filepath.ToSlash(darPath)))
+	if err != nil || (entry.Mode != filemode.Regular && entry.Mode != filemode.Executable) {
+		return nil
+	}
+
+	matches, err := fileIsBlob(sourceDar, entry.Hash)
+	if matches || err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if err := os.Remove(sourceDar); err != nil {
+		return err
+	}
+	if err := checkoutCommit(repo, commitSHA); err != nil {
+		return err
+	}
+	matches, err = fileIsBlob(sourceDar, entry.Hash)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return fmt.Errorf("the local clone doesn't hold the file recorded at commit %s", commitSHA)
+	}
+	return nil
+}
+
+// fileIsBlob reports whether the file at path has the contents of the git blob id.
+func fileIsBlob(path string, id plumbing.Hash) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if info.IsDir() {
+		return false, nil
+	}
+
+	h := plumbing.NewHasher(plumbing.BlobObject, info.Size())
+	if _, err := io.Copy(h, f); err != nil {
+		return false, err
+	}
+	return h.Sum() == id, nil
 }
 
 func checkoutCommit(repo *git.Repository, commitSHA string) error {
