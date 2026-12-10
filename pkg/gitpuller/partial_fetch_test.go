@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"daml.com/x/assistant/pkg/assistantconfig"
 	"daml.com/x/assistant/pkg/damlpackage"
@@ -309,6 +310,63 @@ func TestGitDarPuller_partialFetchRejectsUnusablePaths(t *testing.T) {
 			assert.False(t, repoWasCloned(t, config, dep), "the repository must not be cloned")
 			requireNothingCached(t, config, dep, commit)
 		})
+	}
+}
+
+// The clone reports an unusable path the same way, and leaves the repository unlocked.
+func TestGitDarPuller_cloneRejectsUnusablePaths(t *testing.T) {
+	repo := newTestRepo(t, false)
+	commit := repo.commit(map[string]string{
+		"dars.dar/loyalty.dar": "dar contents",
+		"empty.dar":            "",
+	})
+	config := newTestConfig(t)
+
+	cases := []struct {
+		name, darPath, expected string
+	}{
+		{"missing file", "dars.dar/missing.dar", "not found at commit " + commit.String()},
+		{"directory", "dars.dar", "is a directory, expected a .dar file"},
+		{"empty file", "empty.dar", "is empty"},
+		{"usable file", "dars.dar/loyalty.dar", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dep := repo.dep("main", tc.darPath)
+			pulled, err := New(config).PullDar(t.Context(), dep)
+			require.True(t, repoWasCloned(t, config, dep))
+
+			if tc.expected == "" {
+				require.NoError(t, err)
+				requireDar(t, pulled, "dar contents")
+			} else {
+				require.ErrorContains(t, err, tc.expected)
+				requireNothingCached(t, config, dep, commit)
+			}
+
+			workBase, err := config.GitWorkPathForRepo(dep.Git.CloneURL)
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			unlock, err := lockRepo(ctx, workBase)
+			require.NoError(t, err, "the repository must be unlocked")
+			unlock()
+		})
+	}
+}
+
+func TestGitDarPuller_rejectsPathOutsideRepo(t *testing.T) {
+	repo := newTestRepo(t, true)
+	commit := repo.commit(map[string]string{"loyalty.dar": "dar contents"})
+
+	for _, ref := range []string{"main", commit.String()} {
+		config := newTestConfig(t)
+		dep := repo.dep(ref, "loyalty.dar")
+		dep.Git.DarPath = "../loyalty.dar"
+
+		_, err := New(config).PullDar(t.Context(), dep)
+		require.ErrorContains(t, err, "invalid git cache dar path")
+		assert.False(t, repoWasCloned(t, config, dep), "the repository must not be cloned")
 	}
 }
 

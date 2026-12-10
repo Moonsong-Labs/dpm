@@ -5,14 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path"
 	"path/filepath"
 	"strings"
 	"sync"
 
 	"daml.com/x/assistant/pkg/damlpackage"
-	"daml.com/x/assistant/pkg/utils"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/format/packfile"
@@ -39,43 +37,19 @@ type cloneRequiredError struct {
 func (e *cloneRequiredError) Error() string { return e.reason.Error() }
 func (e *cloneRequiredError) Unwrap() error { return e.reason }
 
-// fetchDarOnly caches the .dar of a git dependency by fetching only the commit,
-// its trees and that one file, instead of cloning the repository. It returns a
-// cloneRequiredError if the caller should clone: the server doesn't support or
-// refused the fetch, or only a checkout can judge the path (a symlink, a
-// submodule, or a name that only differs in case).
-func (p *GitDarPuller) fetchDarOnly(ctx context.Context, dep *damlpackage.ParsedDarDependency) (*PulledGitDar, error) {
+// fetchDarOnly opens the .dar of a git dependency at a commit by fetching only the
+// commit, its trees and that one file, instead of cloning the repository. It
+// returns a cloneRequiredError if the caller should clone: the server doesn't
+// support or refused the fetch, or only a checkout can judge the path (a symlink,
+// a submodule, or a name that only differs in case).
+func fetchDarOnly(ctx context.Context, dep *damlpackage.ParsedDarDependency, commitSHA string) (io.ReadCloser, error) {
 	cloneURL := dep.Git.CloneURL.String()
-	fetchFailed := func(err error) error {
-		return fmt.Errorf("failed to fetch git repository %s (ref %q): %w", cloneURL, dep.Git.Ref, err)
-	}
-
 	darPath := path.Clean(filepath.ToSlash(dep.Git.DarPath))
-	if darPath == "." || path.IsAbs(darPath) || darPath == ".." || strings.HasPrefix(darPath, "../") {
-		return nil, fmt.Errorf("invalid dar path %q", dep.Git.DarPath)
-	}
-
-	commitSHA := dep.Git.Ref
-	if !plumbing.IsHash(commitSHA) {
-		var err error
-		commitSHA, err = resolveRemoteCommit(ctx, cloneURL, dep.Git.Ref)
-		if err != nil {
-			return nil, fetchFailed(err)
-		}
-	}
-
-	cachedDar, err := p.config.CachePathForGitDependency(dep.Git.CloneURL, dep.Git.DarPath, commitSHA)
-	if err != nil {
-		return nil, err
-	}
-	if digest, ok := cachedDarDigest(cachedDar); ok {
-		return &PulledGitDar{ResolvedRef: commitSHA, DarFilePath: cachedDar, Digest: digest}, nil
-	}
 
 	commitHash := plumbing.NewHash(commitSHA)
 	objects, err := fetchCommitTrees(ctx, cloneURL, commitHash)
 	if err != nil {
-		return nil, fetchFailed(err)
+		return nil, fetchFailedError(dep, err)
 	}
 	commit, err := object.GetCommit(objects, commitHash)
 	if err != nil {
@@ -87,57 +61,25 @@ func (p *GitDarPuller) fetchDarOnly(ctx context.Context, dep *damlpackage.Parsed
 	}
 	entry, err := findDarEntry(objects, tree, darPath)
 	if errors.Is(err, errDarNotInTree) {
-		return nil, fmt.Errorf(
-			"dar file %q not found at commit %s in %s; ensure the repository contains a pre-built .dar at that path",
-			dep.Git.DarPath, commitSHA, cloneURL,
-		)
+		return nil, darNotFoundError(dep, commitSHA)
 	}
 	if err != nil {
 		return nil, &cloneRequiredError{fmt.Errorf("%q at commit %s: %w", darPath, commitSHA, err)}
 	}
 	if entry.Mode == filemode.Dir {
-		return nil, fmt.Errorf("dar path %q at commit %s in %s is a directory, expected a .dar file", dep.Git.DarPath, commitSHA, cloneURL)
+		return nil, darIsDirectoryError(dep, commitSHA)
 	}
 
 	// the file itself, asked for by the blob id recorded in the tree
 	file := memory.NewStorage()
 	if err := fetchObjects(ctx, cloneURL, file, []plumbing.Hash{entry.Hash}, false); err != nil {
-		return nil, fetchFailed(err)
+		return nil, fetchFailedError(dep, err)
 	}
 	blob, err := object.GetBlob(file, entry.Hash)
 	if err != nil {
 		return nil, &cloneRequiredError{fmt.Errorf("couldn't read %q at commit %s: %w", darPath, commitSHA, err)}
 	}
-	if blob.Size == 0 {
-		return nil, fmt.Errorf(
-			"dar file %q at commit %s in %s is empty; ensure the repository contains a non-empty pre-built .dar at that path",
-			dep.Git.DarPath, commitSHA, cloneURL,
-		)
-	}
-	contents, err := blob.Reader()
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = contents.Close() }()
-
-	if err := utils.AtomicWriteFile(cachedDar, contents); err != nil {
-		return nil, fmt.Errorf("failed to cache dar from git: %w", err)
-	}
-	digest, err := fileDigest(cachedDar)
-	if err != nil {
-		return nil, err
-	}
-	return &PulledGitDar{ResolvedRef: commitSHA, DarFilePath: cachedDar, Digest: digest}, nil
-}
-
-// cachedDarDigest returns the digest of a non-empty .dar that is already cached.
-func cachedDarDigest(cachedDar string) (string, bool) {
-	info, err := os.Stat(cachedDar)
-	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-		return "", false
-	}
-	digest, err := fileDigest(cachedDar)
-	return digest, err == nil
+	return blob.Reader()
 }
 
 // commitTrees keeps the commit and trees fetched from a repository, by clone URL
