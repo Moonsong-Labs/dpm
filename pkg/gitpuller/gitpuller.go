@@ -170,7 +170,7 @@ func (p *GitDarPuller) pullDar(ctx context.Context, dep *damlpackage.ParsedDarDe
 	if err != nil {
 		return nil, err
 	}
-	digest, err := storeDarFile(cachedDar, sourceDar)
+	digest, err := storeDarFile(cachedDar, sourceDar, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to cache dar from git: %w", err)
 	}
@@ -229,7 +229,7 @@ func (p *GitDarPuller) pullReleaseDar(ctx context.Context, dep *damlpackage.Pars
 	if err != nil {
 		return nil, fmt.Errorf("failed to download release asset %q (release %q): %w", asset, dep.Git.Ref, err)
 	}
-	digest, err := storeDarFile(cachedDar, darPath)
+	digest, err := storeDarFile(cachedDar, darPath, acceptSameReleaseAsset(dep, cachedDar))
 	if err != nil {
 		return nil, err
 	}

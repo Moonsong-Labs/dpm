@@ -133,6 +133,45 @@ func TestGitDarPuller_refetchesTamperedReleaseCache(t *testing.T) {
 	assertCachedDar(t, recovered, darContents)
 }
 
+// The assets of a release can be replaced, so a download that differs from the
+// recorded digest is refused, whether the cached file was altered or removed.
+func TestGitDarPuller_refusesReleaseAssetChangedUpstream(t *testing.T) {
+	spoilers := map[string]func(t *testing.T, cachedDar string){
+		"altered": func(t *testing.T, cachedDar string) {
+			require.NoError(t, os.WriteFile(cachedDar, []byte("tampered"), 0o644))
+		},
+		"removed": func(t *testing.T, cachedDar string) {
+			require.NoError(t, os.Remove(cachedDar))
+		},
+	}
+	for name, spoil := range spoilers {
+		t.Run(name, func(t *testing.T) {
+			config, dep := releaseDep(t, "replaced upstream")
+			cachedDar, err := cachedDarPath(config, dep)
+			require.NoError(t, err)
+			recorded, err := StoreDar(cachedDar, strings.NewReader("release dar contents"))
+			require.NoError(t, err)
+			spoil(t, cachedDar)
+
+			_, err = New(config).PullDar(t.Context(), dep)
+			require.ErrorContains(t, err, "changed upstream")
+			assert.Contains(t, err.Error(), gitparse.FormatGitYamlLine(dep.Git))
+			assert.Contains(t, err.Error(), recorded)
+			assert.False(t, DarIsCached(config, dep))
+			kept, err := os.ReadFile(cachedDar + digestFileSuffix)
+			require.NoError(t, err)
+			assert.Equal(t, recorded, strings.TrimSpace(string(kept)), "the recorded digest is kept")
+
+			// what the error says accepts the new file
+			require.NoError(t, os.RemoveAll(cachedDar))
+			require.NoError(t, os.Remove(cachedDar+digestFileSuffix))
+			pulled, err := New(config).PullDar(t.Context(), dep)
+			require.NoError(t, err)
+			assertCachedDar(t, pulled, "replaced upstream")
+		})
+	}
+}
+
 func TestFetchMissingReleaseAssets_refetchesReleaseCacheWithoutDigest(t *testing.T) {
 	const darContents = "release dar contents"
 	config, dep := releaseDep(t, darContents)

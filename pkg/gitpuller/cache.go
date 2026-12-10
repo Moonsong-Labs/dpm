@@ -32,6 +32,12 @@ var (
 // .dar, so a reader that takes no lock never finds a new .dar next to the digest
 // of an older one.
 func StoreDar(cachedDar string, r io.Reader) (string, error) {
+	return storeDar(cachedDar, r, nil)
+}
+
+// storeDar is StoreDar with a say in what gets stored: when accept returns an error
+// for the digest of r, the cache is left as it was and that error is returned.
+func storeDar(cachedDar string, r io.Reader, accept func(digest string) error) (string, error) {
 	if err := utils.EnsureDirs(filepath.Dir(cachedDar)); err != nil {
 		return "", err
 	}
@@ -51,6 +57,11 @@ func StoreDar(cachedDar string, r io.Reader) (string, error) {
 	}
 
 	digest := "sha256:" + hex.EncodeToString(h.Sum(nil))
+	if accept != nil {
+		if err := accept(digest); err != nil {
+			return "", err
+		}
+	}
 	if err := utils.AtomicWriteFile(cachedDar+digestFileSuffix, strings.NewReader(digest+"\n")); err != nil {
 		return "", err
 	}
@@ -60,13 +71,38 @@ func StoreDar(cachedDar string, r io.Reader) (string, error) {
 	return digest, nil
 }
 
-func storeDarFile(cachedDar, sourceDar string) (string, error) {
+func storeDarFile(cachedDar, sourceDar string, accept func(digest string) error) (string, error) {
 	in, err := os.Open(sourceDar)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = in.Close() }()
-	return StoreDar(cachedDar, in)
+	return storeDar(cachedDar, in, accept)
+}
+
+// acceptSameReleaseAsset accepts a downloaded release asset unless the cache has
+// recorded another digest for it. A commit always has the same files, but the assets
+// of a release can be replaced, and the digest recorded first is what tells.
+func acceptSameReleaseAsset(dep *damlpackage.ParsedDarDependency, cachedDar string) func(digest string) error {
+	return func(digest string) error {
+		digestFile := cachedDar + digestFileSuffix
+		recorded, err := os.ReadFile(digestFile)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("couldn't read the recorded digest of %q: %w", gitparse.FormatGitYamlLine(dep.Git), err)
+		}
+		expected := strings.TrimSpace(string(recorded))
+		if digest == expected {
+			return nil
+		}
+		return fmt.Errorf(
+			"git release asset %q changed upstream since it was cached: its digest was %s and is now %s; "+
+				"to accept the new file, delete %s and %s and run 'dpm install package'",
+			gitparse.FormatGitYamlLine(dep.Git), expected, digest, cachedDar, digestFile,
+		)
+	}
 }
 
 // verifyCachedDar returns the digest of cachedDar after checking it against the
