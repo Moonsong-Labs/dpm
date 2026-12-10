@@ -217,19 +217,90 @@ func TestPullDarExpecting_refetchesCacheThatDiffersFromExpectedDigest(t *testing
 	assertCachedDar(t, recovered, darContents)
 }
 
-func TestPullDarExpecting_failsWhenRefetchedDarStillDiffers(t *testing.T) {
-	config, pinned, pulled := pullPinnedFileRepoDar(t, "fake dar contents")
+func TestPullDarExpecting_keepsCacheWhenFetchedDarStillDiffers(t *testing.T) {
 	expected := "sha256:" + strings.Repeat("0", 64)
+	requireMismatch := func(t *testing.T, config *assistantconfig.Config, dep *damlpackage.ParsedDarDependency, fetched string) {
+		t.Helper()
+		cachedDar, err := cachedDarPath(config, dep)
+		require.NoError(t, err)
+		_, err = StoreDar(cachedDar, strings.NewReader("already cached"))
+		require.NoError(t, err)
 
-	_, err := New(config).PullDarExpecting(t.Context(), pinned, expected)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), gitparse.FormatGitYamlLine(pinned.Git))
-	assert.Contains(t, err.Error(), expected)
-	assert.Contains(t, err.Error(), pulled.Digest)
-	assert.Contains(t, err.Error(), assistantconfig.DpmLockFileName)
+		_, err = New(config).PullDarExpecting(t.Context(), dep, expected)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), gitparse.FormatGitYamlLine(dep.Git))
+		assert.Contains(t, err.Error(), expected)
+		assert.Contains(t, err.Error(), fetched)
+		assert.Contains(t, err.Error(), assistantconfig.DpmLockFileName)
 
-	// the copy that was fetched again is still cached
-	assertCachedDar(t, pulled, "fake dar contents")
+		digest, err := verifyCachedDar(cachedDar)
+		require.NoError(t, err)
+		assertCachedDar(t, &PulledGitDar{DarFilePath: cachedDar, Digest: digest}, "already cached")
+	}
+
+	t.Run("clone", func(t *testing.T) {
+		config, pinned, pulled := pullPinnedFileRepoDar(t, "fake dar contents")
+		requireMismatch(t, config, pinned, pulled.Digest)
+	})
+	t.Run("partial fetch", func(t *testing.T) {
+		repo := newTestRepo(t, true)
+		commit := repo.commit(map[string]string{"loyalty.dar": "dar contents"})
+		config := newTestConfig(t)
+		dep := repo.dep(commit.String(), "loyalty.dar")
+		pulled, err := New(config).PullDar(t.Context(), dep)
+		require.NoError(t, err)
+		requireMismatch(t, config, dep, pulled.Digest)
+		assert.False(t, repoWasCloned(t, config, dep))
+	})
+	t.Run("release asset", func(t *testing.T) {
+		config, dep := releaseDep(t, "release dar contents")
+		pulled, err := New(config).PullDar(t.Context(), dep)
+		require.NoError(t, err)
+		requireMismatch(t, config, dep, pulled.Digest)
+	})
+}
+
+// A .dar that can't be trusted on its own is still the right one if it has the
+// expected digest, even when upstream no longer serves it.
+func TestPullDarExpecting_reusesUnverifiedCacheWithExpectedDigest(t *testing.T) {
+	spoilers := map[string]func(t *testing.T, digestFile string){
+		"cached without a digest": func(t *testing.T, digestFile string) {
+			require.NoError(t, os.Remove(digestFile))
+		},
+		"wrong recorded digest": func(t *testing.T, digestFile string) {
+			require.NoError(t, os.WriteFile(digestFile, []byte("sha256:wrong"), 0o644))
+		},
+	}
+	for name, spoil := range spoilers {
+		t.Run(name, func(t *testing.T) {
+			config, dep := releaseDep(t, "replaced upstream")
+			cachedDar, err := cachedDarPath(config, dep)
+			require.NoError(t, err)
+			expected, err := StoreDar(cachedDar, strings.NewReader("release dar contents"))
+			require.NoError(t, err)
+			spoil(t, cachedDar+digestFileSuffix)
+			require.False(t, DarIsCached(config, dep))
+
+			pulled, err := New(config).PullDarExpecting(t.Context(), dep, expected)
+			require.NoError(t, err)
+			assert.Equal(t, expected, pulled.Digest)
+			assertCachedDar(t, pulled, "release dar contents")
+			assert.True(t, DarIsCached(config, dep))
+		})
+	}
+}
+
+// The expected digest decides, even when the cache recorded another one.
+func TestPullDarExpecting_replacesReleaseAssetWithExpectedOne(t *testing.T) {
+	config, dep := releaseDep(t, "release dar contents")
+	pulled, err := New(config).PullDar(t.Context(), dep)
+	require.NoError(t, err)
+	_, err = StoreDar(pulled.DarFilePath, strings.NewReader("tampered"))
+	require.NoError(t, err)
+
+	recovered, err := New(config).PullDarExpecting(t.Context(), dep, pulled.Digest)
+	require.NoError(t, err)
+	assertCachedDar(t, recovered, "release dar contents")
 }
 
 // A cached .dar that can't be trusted is only replaced once a new copy has

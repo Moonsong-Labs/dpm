@@ -46,8 +46,8 @@ func conclusivef(format string, args ...any) error {
 // false whenever the caller has to clone: a server without partial fetch support,
 // a failed request, or a path the clone has to judge (a symlink, a submodule, or
 // a name that only differs in case).
-func (p *GitDarPuller) pullDarWithoutClone(ctx context.Context, dep *damlpackage.ParsedDarDependency, refetch bool) (pulled *PulledGitDar, done bool, err error) {
-	pulled, err = p.fetchDarOnly(ctx, dep, refetch)
+func (p *GitDarPuller) pullDarWithoutClone(ctx context.Context, dep *damlpackage.ParsedDarDependency, expectedDigest string) (pulled *PulledGitDar, done bool, err error) {
+	pulled, err = p.fetchDarOnly(ctx, dep, expectedDigest)
 	if err == nil {
 		return pulled, true, nil
 	}
@@ -65,7 +65,7 @@ func (p *GitDarPuller) pullDarWithoutClone(ctx context.Context, dep *damlpackage
 	return nil, false, nil
 }
 
-func (p *GitDarPuller) fetchDarOnly(ctx context.Context, dep *damlpackage.ParsedDarDependency, refetch bool) (*PulledGitDar, error) {
+func (p *GitDarPuller) fetchDarOnly(ctx context.Context, dep *damlpackage.ParsedDarDependency, expectedDigest string) (*PulledGitDar, error) {
 	cloneURL := dep.Git.CloneURL.String()
 
 	darPath := path.Clean(filepath.ToSlash(dep.Git.DarPath))
@@ -91,8 +91,8 @@ func (p *GitDarPuller) fetchDarOnly(ctx context.Context, dep *damlpackage.Parsed
 		return nil, err
 	}
 	// the caller has already looked for the cached copy of a pinned commit
-	if !pinned && !refetch {
-		if digest, ok := reuseCachedDar(cachedDar); ok {
+	if !pinned {
+		if digest, ok := reuseCachedDar(cachedDar, expectedDigest); ok {
 			return &PulledGitDar{ResolvedRef: commitSHA, DarFilePath: cachedDar, Digest: digest}, nil
 		}
 	}
@@ -145,7 +145,13 @@ func (p *GitDarPuller) fetchDarOnly(ctx context.Context, dep *damlpackage.Parsed
 	}
 	defer func() { _ = contents.Close() }()
 
-	digest, err := StoreDar(cachedDar, contents)
+	accept := acceptExpectedDigest(dep, expectedDigest)
+	digest, err := storeDar(cachedDar, contents, func(digest string) error {
+		if err := accept(digest); err != nil {
+			return &conclusiveError{err: err} // a clone has the same file
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to cache dar from git: %w", err)
 	}

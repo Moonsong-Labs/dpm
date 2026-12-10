@@ -62,13 +62,17 @@ func storeDar(cachedDar string, r io.Reader, accept func(digest string) error) (
 			return "", err
 		}
 	}
-	if err := utils.AtomicWriteFile(cachedDar+digestFileSuffix, strings.NewReader(digest+"\n")); err != nil {
+	if err := recordDigest(cachedDar, digest); err != nil {
 		return "", err
 	}
 	if err := utils.AtomicCopyFile(staged.Name(), cachedDar); err != nil {
 		return "", err
 	}
 	return digest, nil
+}
+
+func recordDigest(cachedDar, digest string) error {
+	return utils.AtomicWriteFile(cachedDar+digestFileSuffix, strings.NewReader(digest+"\n"))
 }
 
 func storeDarFile(cachedDar, sourceDar string, accept func(digest string) error) (string, error) {
@@ -148,40 +152,61 @@ func CheckCachedDar(config *assistantconfig.Config, dep *damlpackage.ParsedDarDe
 	return err
 }
 
-// reuseCachedDar returns the digest of a verified cached .dar. An unverified one is
-// reported and left in place: the caller fetches it again, and StoreDar replaces it
-// once the new copy has arrived.
-func reuseCachedDar(cachedDar string) (string, bool) {
+// verifyExpectedDar is verifyCachedDar for a caller that knows which digest the .dar
+// must have. An empty expectedDigest accepts any verified .dar.
+func verifyExpectedDar(cachedDar, expectedDigest string) (string, error) {
 	digest, err := verifyCachedDar(cachedDar)
+	if err != nil {
+		return "", err
+	}
+	if expectedDigest != "" && digest != expectedDigest {
+		return "", fmt.Errorf("%w: %s has digest %s, expected %s", ErrCachedDarUnverified, cachedDar, digest, expectedDigest)
+	}
+	return digest, nil
+}
+
+// reuseCachedDar returns the digest of a cached .dar that passes verifyExpectedDar.
+// One without a valid recorded digest is also reused if it has the expected digest,
+// which is then recorded. Any other is reported and left in place: the caller fetches
+// it again, and storeDar replaces it once the new copy has arrived. The caller holds
+// the lock of the repository.
+func reuseCachedDar(cachedDar, expectedDigest string) (string, bool) {
+	digest, err := verifyExpectedDar(cachedDar, expectedDigest)
 	if err == nil {
 		return digest, true
 	}
-	if errors.Is(err, ErrCachedDarUnverified) {
-		_, _ = fmt.Fprintf(os.Stderr, "Fetching cached dar again: %v\n", err)
+	if !errors.Is(err, ErrCachedDarUnverified) {
+		return "", false
 	}
+	if expectedDigest != "" {
+		if digest, digestErr := FileDigest(cachedDar); digestErr == nil && digest == expectedDigest {
+			recordErr := recordDigest(cachedDar, digest)
+			if recordErr == nil {
+				return digest, true
+			}
+			err = recordErr
+		}
+	}
+	_, _ = fmt.Fprintf(os.Stderr, "Fetching cached dar again: %v\n", err)
 	return "", false
 }
 
-// PullDarExpecting pulls the dar and checks it against expectedDigest (for example the
-// digest recorded in dpm.lock). On a mismatch the dar is fetched once more before
-// failing; the cached copy stays until a new one replaces it. An empty expectedDigest
-// skips the check.
+// acceptExpectedDigest accepts a fetched .dar only if it has expectedDigest. An empty
+// one accepts any.
+func acceptExpectedDigest(dep *damlpackage.ParsedDarDependency, expectedDigest string) func(digest string) error {
+	return func(digest string) error {
+		if expectedDigest == "" || digest == expectedDigest {
+			return nil
+		}
+		return DigestMismatchError(gitparse.FormatGitYamlLine(dep.Git), expectedDigest, digest)
+	}
+}
+
+// PullDarExpecting pulls a dar that must have expectedDigest (for example the digest
+// recorded in dpm.lock). A cached copy with another digest is fetched again, and only
+// replaced if the fetched one has expectedDigest. An empty expectedDigest skips the check.
 func (p *GitDarPuller) PullDarExpecting(ctx context.Context, dep *damlpackage.ParsedDarDependency, expectedDigest string) (*PulledGitDar, error) {
-	pulled, err := p.PullDar(ctx, dep)
-	if err != nil || expectedDigest == "" || pulled.Digest == expectedDigest {
-		return pulled, err
-	}
-
-	_, _ = fmt.Fprintf(os.Stderr, "Fetching cached dar again: %s has digest %s, expected %s\n", pulled.DarFilePath, pulled.Digest, expectedDigest)
-
-	pulled, err = p.pullDar(ctx, dep, true)
-	if err != nil {
-		return nil, err
-	}
-	if pulled.Digest != expectedDigest {
-		return nil, DigestMismatchError(gitparse.FormatGitYamlLine(dep.Git), expectedDigest, pulled.Digest)
-	}
-	return pulled, nil
+	return p.pullDar(ctx, dep, expectedDigest)
 }
 
 // DigestMismatchError reports a git dependency whose .dar differs from the locked digest.

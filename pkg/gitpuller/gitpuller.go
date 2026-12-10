@@ -78,20 +78,20 @@ func PullGitDar(ctx context.Context, config *assistantconfig.Config, dep *damlpa
 }
 
 func (p *GitDarPuller) PullDar(ctx context.Context, dep *damlpackage.ParsedDarDependency) (*PulledGitDar, error) {
-	return p.pullDar(ctx, dep, false)
+	return p.pullDar(ctx, dep, "")
 }
 
-// pullDar caches the .dar of a git dependency. With refetch it is fetched even if
-// the cache already holds a verified copy. The check of the cached copy, the fetch
+// pullDar caches the .dar of a git dependency. Unless expectedDigest is empty, a .dar
+// with another digest is neither reused nor stored. The check of the cached copy, the fetch
 // and the store all happen under the lock of the repository, so that concurrent
 // dpm runs neither fetch the same .dar twice nor replace each other's copy.
-func (p *GitDarPuller) pullDar(ctx context.Context, dep *damlpackage.ParsedDarDependency, refetch bool) (*PulledGitDar, error) {
+func (p *GitDarPuller) pullDar(ctx context.Context, dep *damlpackage.ParsedDarDependency, expectedDigest string) (*PulledGitDar, error) {
 	if dep == nil || dep.Git.CloneURL == nil {
 		return nil, fmt.Errorf("invalid git dependency: missing clone URL")
 	}
 	if dep.Git.Release {
 		_, _ = fmt.Fprintf(os.Stderr, "Resolving git release: downloading %s\n", gitparse.DescribeGitFetch(dep.Git))
-		return p.pullReleaseDar(ctx, dep, refetch)
+		return p.pullReleaseDar(ctx, dep, expectedDigest)
 	}
 
 	pinnedDar := ""
@@ -101,11 +101,9 @@ func (p *GitDarPuller) pullDar(ctx context.Context, dep *damlpackage.ParsedDarDe
 		if err != nil {
 			return nil, err
 		}
-		if !refetch {
-			// a verified copy needs no lock
-			if digest, err := verifyCachedDar(pinnedDar); err == nil {
-				return &PulledGitDar{ResolvedRef: dep.Git.Ref, DarFilePath: pinnedDar, Digest: digest}, nil
-			}
+		// a verified copy needs no lock
+		if digest, err := verifyExpectedDar(pinnedDar, expectedDigest); err == nil {
+			return &PulledGitDar{ResolvedRef: dep.Git.Ref, DarFilePath: pinnedDar, Digest: digest}, nil
 		}
 	}
 
@@ -118,14 +116,14 @@ func (p *GitDarPuller) pullDar(ctx context.Context, dep *damlpackage.ParsedDarDe
 	}
 	defer unlock()
 
-	if pinnedDar != "" && !refetch {
+	if pinnedDar != "" {
 		// another dpm may have stored the dar while this one waited for the lock
-		if digest, ok := reuseCachedDar(pinnedDar); ok {
+		if digest, ok := reuseCachedDar(pinnedDar, expectedDigest); ok {
 			return &PulledGitDar{ResolvedRef: dep.Git.Ref, DarFilePath: pinnedDar, Digest: digest}, nil
 		}
 	}
 
-	if pulled, done, err := p.pullDarWithoutClone(ctx, dep, refetch); done {
+	if pulled, done, err := p.pullDarWithoutClone(ctx, dep, expectedDigest); done {
 		return pulled, err
 	}
 
@@ -170,7 +168,7 @@ func (p *GitDarPuller) pullDar(ctx context.Context, dep *damlpackage.ParsedDarDe
 	if err != nil {
 		return nil, err
 	}
-	digest, err := storeDarFile(cachedDar, sourceDar, nil)
+	digest, err := storeDarFile(cachedDar, sourceDar, acceptExpectedDigest(dep, expectedDigest))
 	if err != nil {
 		return nil, fmt.Errorf("failed to cache dar from git: %w", err)
 	}
@@ -182,7 +180,7 @@ func (p *GitDarPuller) pullDar(ctx context.Context, dep *damlpackage.ParsedDarDe
 	}, nil
 }
 
-func (p *GitDarPuller) pullReleaseDar(ctx context.Context, dep *damlpackage.ParsedDarDependency, refetch bool) (*PulledGitDar, error) {
+func (p *GitDarPuller) pullReleaseDar(ctx context.Context, dep *damlpackage.ParsedDarDependency, expectedDigest string) (*PulledGitDar, error) {
 	asset := strings.TrimSpace(dep.Git.DarPath)
 	if asset == "" {
 		return nil, fmt.Errorf(
@@ -199,11 +197,9 @@ func (p *GitDarPuller) pullReleaseDar(ctx context.Context, dep *damlpackage.Pars
 		return nil, err
 	}
 
-	if !refetch {
-		// a verified copy needs no lock
-		if digest, err := verifyCachedDar(cachedDar); err == nil {
-			return &PulledGitDar{ResolvedRef: dep.Git.Ref, DarFilePath: cachedDar, Digest: digest}, nil
-		}
+	// a verified copy needs no lock
+	if digest, err := verifyExpectedDar(cachedDar, expectedDigest); err == nil {
+		return &PulledGitDar{ResolvedRef: dep.Git.Ref, DarFilePath: cachedDar, Digest: digest}, nil
 	}
 
 	unlock, _, err := p.lockRepoOf(ctx, dep)
@@ -212,11 +208,9 @@ func (p *GitDarPuller) pullReleaseDar(ctx context.Context, dep *damlpackage.Pars
 	}
 	defer unlock()
 
-	if !refetch {
-		// another dpm may have stored the dar while this one waited for the lock
-		if digest, ok := reuseCachedDar(cachedDar); ok {
-			return &PulledGitDar{ResolvedRef: dep.Git.Ref, DarFilePath: cachedDar, Digest: digest}, nil
-		}
+	// another dpm may have stored the dar while this one waited for the lock
+	if digest, ok := reuseCachedDar(cachedDar, expectedDigest); ok {
+		return &PulledGitDar{ResolvedRef: dep.Git.Ref, DarFilePath: cachedDar, Digest: digest}, nil
 	}
 
 	downloadDir, err := os.MkdirTemp(filepath.Dir(cachedDar), ".download-*")
@@ -229,7 +223,12 @@ func (p *GitDarPuller) pullReleaseDar(ctx context.Context, dep *damlpackage.Pars
 	if err != nil {
 		return nil, fmt.Errorf("failed to download release asset %q (release %q): %w", asset, dep.Git.Ref, err)
 	}
-	digest, err := storeDarFile(cachedDar, darPath, acceptSameReleaseAsset(dep, cachedDar))
+	accept := acceptSameReleaseAsset(dep, cachedDar)
+	if expectedDigest != "" {
+		// the caller knows better than the cache which digest is the right one
+		accept = acceptExpectedDigest(dep, expectedDigest)
+	}
+	digest, err := storeDarFile(cachedDar, darPath, accept)
 	if err != nil {
 		return nil, err
 	}
