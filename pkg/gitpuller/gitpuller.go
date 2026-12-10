@@ -333,8 +333,8 @@ func (p *GitDarPuller) cloneOrOpen(ctx context.Context, workBase, cloneURL, ref 
 var errRemoteRefNotFound = errors.New("couldn't find remote ref")
 
 // resolveRemoteCommit returns the commit a remote branch or tag points at (like
-// git ls-remote), preferring a branch over a tag as resolveRefType does. HEAD is
-// the remote's default branch.
+// git ls-remote). A tag wins over a branch of the same name, as it does when
+// resolveCommit resolves the name in a clone. HEAD is the remote's default branch.
 func resolveRemoteCommit(ctx context.Context, cloneURL, ref string) (string, error) {
 	remote := git.NewRemote(memory.NewStorage(), &config.RemoteConfig{
 		Name: "origin",
@@ -352,9 +352,9 @@ func resolveRemoteCommit(ctx context.Context, cloneURL, ref string) (string, err
 
 	// an annotated tag is listed twice: the tag object, and the commit it points at as "<tag>^{}"
 	candidates := []plumbing.ReferenceName{
-		plumbing.NewBranchReferenceName(ref),
 		plumbing.ReferenceName(plumbing.NewTagReferenceName(ref).String() + "^{}"),
 		plumbing.NewTagReferenceName(ref),
+		plumbing.NewBranchReferenceName(ref),
 	}
 	if ref == "HEAD" {
 		candidates = []plumbing.ReferenceName{plumbing.HEAD}

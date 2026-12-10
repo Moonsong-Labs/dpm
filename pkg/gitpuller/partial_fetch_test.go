@@ -193,6 +193,47 @@ func TestGitDarPuller_partialFetchMatchesClone(t *testing.T) {
 	assert.Equal(t, cloneRel, partialRel)
 }
 
+func TestGitDarPuller_partialFetchPrefersTagOverBranchLikeClone(t *testing.T) {
+	for _, annotated := range []bool{false, true} {
+		name := "lightweight tag"
+		if annotated {
+			name = "annotated tag"
+		}
+		t.Run(name, func(t *testing.T) {
+			repo := newTestRepo(t, false)
+			tagged := repo.commit(map[string]string{"loyalty.dar": "tagged dar"})
+			var tagOpts *git.CreateTagOptions
+			if annotated {
+				tagOpts = &git.CreateTagOptions{
+					Tagger:  &object.Signature{Name: "test", Email: "test@test"},
+					Message: "release",
+				}
+			}
+			_, err := repo.repo.CreateTag("release", tagged, tagOpts)
+			require.NoError(t, err)
+			branch := repo.commit(map[string]string{"loyalty.dar": "branch dar"})
+			require.NoError(t, repo.repo.Storer.SetReference(
+				plumbing.NewHashReference(plumbing.NewBranchReferenceName("release"), branch)))
+			dep := repo.dep("release", "loyalty.dar")
+
+			cloneConfig := newTestConfig(t)
+			cloned, err := New(cloneConfig).PullDar(t.Context(), dep)
+			require.NoError(t, err)
+			require.True(t, repoWasCloned(t, cloneConfig, dep))
+
+			testutil.AllowPartialFetch(t, repo.cloneURL)
+			partialConfig := newTestConfig(t)
+			partial, err := New(partialConfig).PullDar(t.Context(), dep)
+			require.NoError(t, err)
+			require.False(t, repoWasCloned(t, partialConfig, dep))
+
+			assert.Equal(t, tagged.String(), cloned.ResolvedRef)
+			assert.Equal(t, tagged.String(), partial.ResolvedRef)
+			requireDar(t, partial, "tagged dar")
+		})
+	}
+}
+
 func TestGitDarPuller_clonesWhenPartialFetchIsNotServed(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -263,9 +304,13 @@ func TestGitDarPuller_partialFetchLeavesCaseMismatchToClone(t *testing.T) {
 	config := newTestConfig(t)
 	dep := repo.dep("main", "DARS/loyalty.dar")
 
-	_, _ = New(config).PullDar(t.Context(), dep)
+	// whether the clone finds the file depends on the file system
+	pulled, err := New(config).PullDar(t.Context(), dep)
 
 	assert.True(t, repoWasCloned(t, config, dep))
+	if err == nil {
+		requireDar(t, pulled, "dar contents")
+	}
 }
 
 func TestGitDarPuller_partialFetchLeavesSymlinksToClone(t *testing.T) {
