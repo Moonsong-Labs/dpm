@@ -125,7 +125,7 @@ func (d *DeepResolver) resolvePackageAndDars(ctx context.Context, absPath string
 		return nil, err
 	}
 
-	if err := lock.VerifyGitDigests(); err != nil {
+	if err := lock.LocateGitDars(d.config); err != nil {
 		return nil, err
 	}
 	applyLockedDars(result.ShallowResolution, lock)

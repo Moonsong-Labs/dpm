@@ -84,30 +84,36 @@ func TestResolveDar_verifiesCachedGitDar(t *testing.T) {
 	}
 }
 
-// With the lockfile enabled, resolution takes .dar paths from dpm.lock, so it must
-// check them against the locked digests before handing them to the compiler.
+// With the lockfile enabled, resolution takes .dars from dpm.lock, so it must find
+// them in the local cache and check them against the locked digests before handing them to the compiler.
 func TestRunDeepResolution_verifiesLockedGitDarDigest(t *testing.T) {
 	t.Setenv(assistantconfig.DpmLockfileEnabledEnvVar, "true")
 	t.Setenv(assistantconfig.EditionEnvVar, "enterprise")
 
+	config, err := assistantconfig.GetWithCustomDamlHome(t.TempDir())
+	require.NoError(t, err)
+
 	packagePath := t.TempDir()
 	require.NoError(t, os.CopyFS(packagePath, os.DirFS(testutil.TestdataPath(t, "daml-package-sdk-only"))))
 
-	darPath := filepath.Join(t.TempDir(), "foo.dar")
-	require.NoError(t, os.WriteFile(darPath, []byte("dar contents"), 0o644))
-	digest, err := gitpuller.FileDigest(darPath)
-	require.NoError(t, err)
-
 	uri, err := url.Parse("git://github.com/org/repo@" + strings.Repeat("a", 40) + "?path=packages%2Ffoo.dar")
+	require.NoError(t, err)
+	git, err := gitparse.GitSourceFromURI(uri)
+	require.NoError(t, err)
+	darPath, err := gitpuller.CachedDarPath(config, git)
+	require.NoError(t, err)
+	digest, err := gitpuller.StoreDar(darPath, strings.NewReader("dar contents"))
 	require.NoError(t, err)
 	lock, err := yaml.Marshal(&packagelock.PackageLock{
 		ManifestMeta: schema.ManifestMeta{APIVersion: packagelock.PackageLockAPIVersion, Kind: packagelock.PackageLockKind},
-		Dars:         []*packagelock.Dar{{URI: uri, Digest: digest, Path: darPath}},
+		Dars:         []*packagelock.Dar{{URI: uri, Digest: digest, Path: "/home/someone/else/.dpm/foo.dar"}},
 	})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(packagePath, assistantconfig.DpmLockFileName), lock, 0o644))
 
 	withResolver(t, packagePath, func(resolver *DeepResolver) {
+		resolver.config.CachePath = config.CachePath
+
 		result, err := resolver.RunDeepResolution(testutil.Context(t))
 		require.NoError(t, err)
 		pkg := lo.Values(result.Packages)[0]

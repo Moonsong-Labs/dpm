@@ -72,7 +72,7 @@ func storeDar(cachedDar string, r io.Reader, accept func(digest string) error) (
 }
 
 func recordDigest(cachedDar, digest string) error {
-	return utils.AtomicWriteFile(cachedDar+digestFileSuffix, strings.NewReader(digest+"\n"))
+	return utils.AtomicWriteFile(DigestFile(cachedDar), strings.NewReader(digest+"\n"))
 }
 
 func storeDarFile(cachedDar, sourceDar string, accept func(digest string) error) (string, error) {
@@ -89,7 +89,7 @@ func storeDarFile(cachedDar, sourceDar string, accept func(digest string) error)
 // of a release can be replaced, and the digest recorded first is what tells.
 func acceptSameReleaseAsset(dep *damlpackage.ParsedDarDependency, cachedDar string) func(digest string) error {
 	return func(digest string) error {
-		digestFile := cachedDar + digestFileSuffix
+		digestFile := DigestFile(cachedDar)
 		recorded, err := os.ReadFile(digestFile)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -116,7 +116,7 @@ func verifyCachedDar(cachedDar string) (string, error) {
 	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 		return "", ErrDarNotCached
 	}
-	recorded, err := os.ReadFile(cachedDar + digestFileSuffix)
+	recorded, err := os.ReadFile(DigestFile(cachedDar))
 	if err != nil {
 		return "", fmt.Errorf("%w: no recorded digest for %s", ErrCachedDarUnverified, cachedDar)
 	}
@@ -130,14 +130,24 @@ func verifyCachedDar(cachedDar string) (string, error) {
 	return digest, nil
 }
 
+// DigestFile returns the file that records the digest of a cached .dar.
+func DigestFile(cachedDar string) string {
+	return cachedDar + digestFileSuffix
+}
+
+// CachedDarPath returns where the cache keeps the .dar of a git dependency.
+func CachedDarPath(config *assistantconfig.Config, git gitparse.GitSource) (string, error) {
+	if git.Release {
+		return config.CachePathForGitRelease(git.CloneURL, git.Ref, git.DarPath)
+	}
+	return config.CachePathForGitDependency(git.CloneURL, git.DarPath, git.Ref)
+}
+
 func cachedDarPath(config *assistantconfig.Config, dep *damlpackage.ParsedDarDependency) (string, error) {
 	if config == nil || dep == nil || dep.Git.CloneURL == nil {
 		return "", ErrDarNotCached
 	}
-	if dep.Git.Release {
-		return config.CachePathForGitRelease(dep.Git.CloneURL, dep.Git.Ref, dep.Git.DarPath)
-	}
-	return config.CachePathForGitDependency(dep.Git.CloneURL, dep.Git.DarPath, dep.Git.Ref)
+	return CachedDarPath(config, dep.Git)
 }
 
 // CheckCachedDar returns nil when the cache holds the .dar for this dependency and it

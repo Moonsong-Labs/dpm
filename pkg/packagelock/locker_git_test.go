@@ -2,6 +2,7 @@ package packagelock
 
 import (
 	"context"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -174,37 +175,71 @@ func TestResolveGitDar_rejectsAmbiguousPinBeforeFetch(t *testing.T) {
 	assert.Equal(t, "main", main.Git.Ref)
 }
 
-func TestVerifyGitDigests(t *testing.T) {
-	darPath := filepath.Join(t.TempDir(), "foo.dar")
-	require.NoError(t, os.WriteFile(darPath, []byte("dar contents"), 0o644))
-	digest, err := gitpuller.FileDigest(darPath)
+func TestLocateGitDars(t *testing.T) {
+	const releaseLine = "git:github.com/org/repo?release=pkg@1.0.0&asset=pkg-1.0.0.dar"
+
+	for name, raw := range map[string]string{"path": fooLine, "release": releaseLine} {
+		t.Run(name, func(t *testing.T) {
+			config, err := assistantconfig.GetWithCustomDamlHome(t.TempDir())
+			require.NoError(t, err)
+			dep := gitDep(t, raw)
+			if !dep.Git.Release {
+				dep = dep.WithGitRef(shaMain)
+			}
+			uri, err := gitparse.PinnedGitURI(dep.FullUrl, dep.Git, dep.Git.Ref)
+			require.NoError(t, err)
+			darPath, err := gitpuller.CachedDarPath(config, dep.Git)
+			require.NoError(t, err)
+			digest, err := gitpuller.StoreDar(darPath, strings.NewReader("dar contents"))
+			require.NoError(t, err)
+
+			ociURI, err := url.Parse("oci://example.com/foo/bar:1.0.0")
+			require.NoError(t, err)
+			oci := &Dar{URI: ociURI, Path: "not-touched"}
+			withoutDigest := lockedDar(t, barLine, shaMain)
+			locked := &Dar{URI: uri, Digest: digest, Path: "/home/someone/else/.dpm/cache/git/foo.dar"}
+			lock := &PackageLock{Dars: []*Dar{oci, withoutDigest, locked}}
+
+			require.NoError(t, lock.LocateGitDars(config))
+			assert.Equal(t, darPath, locked.Path, "the path of another machine is replaced")
+			assert.Equal(t, "not-touched", oci.Path)
+			assert.NotEmpty(t, withoutDigest.Path)
+
+			require.NoError(t, os.WriteFile(darPath, []byte("tampered"), 0o644))
+			tampered, err := gitpuller.FileDigest(darPath)
+			require.NoError(t, err)
+			err = lock.LocateGitDars(config)
+			require.Error(t, err)
+			for _, want := range []string{uri.String(), digest, tampered, darPath, gitpuller.DigestFile(darPath), "dpm install package", "dpm versions --active"} {
+				assert.Contains(t, err.Error(), want)
+			}
+
+			require.NoError(t, os.Remove(darPath))
+			err = lock.LocateGitDars(config)
+			require.ErrorContains(t, err, "not installed")
+			assert.Contains(t, err.Error(), "dpm install package")
+			assert.Contains(t, err.Error(), "dpm versions --active")
+		})
+	}
+}
+
+// The locked URI comes from a file, so it must not reach outside of the cache.
+func TestLocateGitDars_rejectsUnusableURI(t *testing.T) {
+	config, err := assistantconfig.GetWithCustomDamlHome(t.TempDir())
 	require.NoError(t, err)
 
-	locked := lockedDar(t, fooLine, shaMain)
-	locked.Path = darPath
-	locked.Digest = digest
-	lock := &PackageLock{Dars: []*Dar{
-		{URI: gitDep(t, fooLine).FullUrl, Path: "builtin-or-oci-are-not-checked"},
-		lockedDar(t, barLine, shaMain), // no digest recorded
-		locked,
-	}}
-	require.NoError(t, lock.VerifyGitDigests())
-
-	require.NoError(t, os.WriteFile(darPath, []byte("tampered"), 0o644))
-	tampered, err := gitpuller.FileDigest(darPath)
-	require.NoError(t, err)
-
-	err = lock.VerifyGitDigests()
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "foo.dar")
-	assert.Contains(t, err.Error(), digest)
-	assert.Contains(t, err.Error(), tampered)
-	assert.Contains(t, err.Error(), "dpm install package")
-
-	require.NoError(t, os.Remove(darPath))
-	err = lock.VerifyGitDigests()
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "dpm install package")
+	for _, raw := range []string{
+		"git://github.com/org/repo?path=foo.dar",
+		"git://github.com/org/repo@" + shaMain,
+		"git://github.com/org/repo@" + shaMain + "?path=..%2F..%2Ffoo.dar",
+		"git://github.com/org/..@" + shaMain + "?path=foo.dar",
+		"git://github.com/org/repo@..%2F..?path=foo.dar",
+	} {
+		uri, err := url.Parse(raw)
+		require.NoError(t, err)
+		lock := &PackageLock{Dars: []*Dar{{URI: uri, Path: "/etc/passwd"}}}
+		assert.ErrorContains(t, lock.LocateGitDars(config), raw)
+	}
 }
 
 func TestResolveGitDar_checksLockedDigest(t *testing.T) {
