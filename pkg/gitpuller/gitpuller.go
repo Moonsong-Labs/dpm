@@ -122,8 +122,16 @@ func (p *GitDarPuller) PullDar(ctx context.Context, dep *damlpackage.ParsedDarDe
 
 	_, _ = fmt.Fprintf(os.Stderr, "Resolving git dependency: fetching %s\n", gitparse.DescribeGitFetch(dep.Git))
 
-	if pulled, done, err := p.pullDarWithoutClone(ctx, dep); done {
+	pulled, err := p.fetchDarOnly(ctx, dep)
+	if err != nil && ctx.Err() != nil {
+		return nil, fmt.Errorf("failed to fetch git repository %s (ref %q): %w", dep.Git.CloneURL, dep.Git.Ref, ctx.Err())
+	}
+	var cloneRequired *cloneRequiredError
+	if !errors.As(err, &cloneRequired) {
 		return pulled, err
+	}
+	if !errors.Is(err, errPartialFetchUnsupported) {
+		_, _ = fmt.Fprintf(os.Stderr, "Couldn't fetch only the dar file, cloning the repository instead: %v\n", err)
 	}
 
 	cloneURL := dep.Git.CloneURL.String()
@@ -329,9 +337,6 @@ func (p *GitDarPuller) cloneOrOpen(ctx context.Context, workBase, cloneURL, ref 
 	return repo, commitSHA, nil
 }
 
-// errRemoteRefNotFound means the remote was listed and has no such branch or tag.
-var errRemoteRefNotFound = errors.New("couldn't find remote ref")
-
 // resolveRemoteCommit returns the commit a remote branch or tag points at (like
 // git ls-remote). A tag wins over a branch of the same name, as it does when
 // resolveCommit resolves the name in a clone. HEAD is the remote's default branch.
@@ -368,7 +373,7 @@ func resolveRemoteCommit(ctx context.Context, cloneURL, ref string) (string, err
 			return r.Hash().String(), nil
 		}
 	}
-	return "", fmt.Errorf("%w %q as branch or tag", errRemoteRefNotFound, ref)
+	return "", fmt.Errorf("couldn't find remote ref %q as branch or tag", ref)
 }
 
 // resolveRefType classifies a remote ref as a branch or tag (like git ls-remote).

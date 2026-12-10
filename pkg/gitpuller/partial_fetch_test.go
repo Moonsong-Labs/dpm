@@ -13,6 +13,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -292,6 +293,48 @@ func TestGitDarPuller_partialFetchRejectsUnusablePaths(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.expected)
 			assert.False(t, repoWasCloned(t, config, dep), "the repository must not be cloned")
 			requireNothingCached(t, config, dep, commit)
+		})
+	}
+}
+
+// Cloning can't fix these, so they are reported without trying.
+func TestGitDarPuller_partialFetchDoesNotCloneOnFinalErrors(t *testing.T) {
+	requireNoCloneAttempt := func(t *testing.T, config *assistantconfig.Config, dep *damlpackage.ParsedDarDependency) {
+		t.Helper()
+		// created before cloning, and left in place by a clone that fails
+		workBase, err := config.GitWorkPathForRepo(dep.Git.CloneURL)
+		require.NoError(t, err)
+		assert.NoDirExists(t, workBase, "cloning must not be attempted")
+	}
+
+	t.Run("cache is not writable", func(t *testing.T) {
+		repo := newTestRepo(t, true)
+		commit := repo.commit(map[string]string{"dars/loyalty.dar": "dar contents"})
+		config := newTestConfig(t)
+		dep := repo.dep(commit.String(), "dars/loyalty.dar")
+
+		cachedDar, err := config.CachePathForGitDependency(dep.Git.CloneURL, dep.Git.DarPath, commit.String())
+		require.NoError(t, err)
+		blocked := filepath.Dir(cachedDar)
+		require.NoError(t, os.MkdirAll(filepath.Dir(blocked), 0o755))
+		require.NoError(t, os.WriteFile(blocked, nil, 0o644))
+
+		_, err = New(config).PullDar(t.Context(), dep)
+		require.ErrorContains(t, err, "failed to cache dar from git")
+		requireNoCloneAttempt(t, config, dep)
+	})
+
+	for name, ref := range map[string]string{"branch": "main", "pinned commit": strings.Repeat("a", 40)} {
+		t.Run("missing repository, "+name, func(t *testing.T) {
+			repo := newTestRepo(t, true)
+			require.NoError(t, os.RemoveAll(filepath.Join(repo.dir, ".git")))
+			config := newTestConfig(t)
+			dep := repo.dep(ref, "loyalty.dar")
+
+			_, err := New(config).PullDar(t.Context(), dep)
+			require.ErrorIs(t, err, transport.ErrRepositoryNotFound)
+			require.ErrorContains(t, err, "failed to fetch git repository")
+			requireNoCloneAttempt(t, config, dep)
 		})
 	}
 }

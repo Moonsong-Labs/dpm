@@ -30,44 +30,25 @@ import (
 // cloning is the expected way to get the file rather than a failure worth reporting.
 var errPartialFetchUnsupported = errors.New("server does not support partial fetch")
 
-// conclusiveError is an answer that cloning the repository would not change: the
-// ref doesn't exist, or the commit has no usable file at the dar path.
-type conclusiveError struct {
-	err error
+// cloneRequiredError is a failed partial fetch that cloning the repository may get
+// around. Any other error is final: the clone would fail the same way.
+type cloneRequiredError struct {
+	reason error
 }
 
-func (e *conclusiveError) Error() string { return e.err.Error() }
+func (e *cloneRequiredError) Error() string { return e.reason.Error() }
+func (e *cloneRequiredError) Unwrap() error { return e.reason }
 
-func conclusivef(format string, args ...any) error {
-	return &conclusiveError{err: fmt.Errorf(format, args...)}
-}
-
-// pullDarWithoutClone caches the .dar of a git dependency by fetching only the
-// commit, its trees and that one file, instead of cloning the repository. done is
-// false whenever the caller has to clone: a server without partial fetch support,
-// a failed request, or a path the clone has to judge (a symlink, a submodule, or
-// a name that only differs in case).
-func (p *GitDarPuller) pullDarWithoutClone(ctx context.Context, dep *damlpackage.ParsedDarDependency) (pulled *PulledGitDar, done bool, err error) {
-	pulled, err = p.fetchDarOnly(ctx, dep)
-	if err == nil {
-		return pulled, true, nil
-	}
-
-	var conclusive *conclusiveError
-	if errors.As(err, &conclusive) {
-		return nil, true, conclusive.err
-	}
-	if ctx.Err() != nil {
-		return nil, true, fmt.Errorf("failed to fetch git repository %s (ref %q): %w", dep.Git.CloneURL, dep.Git.Ref, ctx.Err())
-	}
-	if !errors.Is(err, errPartialFetchUnsupported) {
-		_, _ = fmt.Fprintf(os.Stderr, "Couldn't fetch only the dar file, cloning the repository instead: %v\n", err)
-	}
-	return nil, false, nil
-}
-
+// fetchDarOnly caches the .dar of a git dependency by fetching only the commit,
+// its trees and that one file, instead of cloning the repository. It returns a
+// cloneRequiredError if the caller should clone: the server doesn't support or
+// refused the fetch, or only a checkout can judge the path (a symlink, a
+// submodule, or a name that only differs in case).
 func (p *GitDarPuller) fetchDarOnly(ctx context.Context, dep *damlpackage.ParsedDarDependency) (*PulledGitDar, error) {
 	cloneURL := dep.Git.CloneURL.String()
+	fetchFailed := func(err error) error {
+		return fmt.Errorf("failed to fetch git repository %s (ref %q): %w", cloneURL, dep.Git.Ref, err)
+	}
 
 	darPath := path.Clean(filepath.ToSlash(dep.Git.DarPath))
 	if darPath == "." || path.IsAbs(darPath) || darPath == ".." || strings.HasPrefix(darPath, "../") {
@@ -78,11 +59,8 @@ func (p *GitDarPuller) fetchDarOnly(ctx context.Context, dep *damlpackage.Parsed
 	if !plumbing.IsHash(commitSHA) {
 		var err error
 		commitSHA, err = resolveRemoteCommit(ctx, cloneURL, dep.Git.Ref)
-		if errors.Is(err, errRemoteRefNotFound) {
-			return nil, conclusivef("failed to fetch git repository %s (ref %q): %w", cloneURL, dep.Git.Ref, err)
-		}
 		if err != nil {
-			return nil, err
+			return nil, fetchFailed(err)
 		}
 	}
 
@@ -97,41 +75,41 @@ func (p *GitDarPuller) fetchDarOnly(ctx context.Context, dep *damlpackage.Parsed
 	commitHash := plumbing.NewHash(commitSHA)
 	objects, err := fetchCommitTrees(ctx, cloneURL, commitHash)
 	if err != nil {
-		return nil, err
+		return nil, fetchFailed(err)
 	}
 	commit, err := object.GetCommit(objects, commitHash)
 	if err != nil {
-		return nil, fmt.Errorf("couldn't read commit %s: %w", commitSHA, err)
+		return nil, &cloneRequiredError{fmt.Errorf("couldn't read commit %s: %w", commitSHA, err)}
 	}
 	tree, err := commit.Tree()
 	if err != nil {
-		return nil, fmt.Errorf("couldn't read the tree of commit %s: %w", commitSHA, err)
+		return nil, &cloneRequiredError{fmt.Errorf("couldn't read the tree of commit %s: %w", commitSHA, err)}
 	}
 	entry, err := findDarEntry(objects, tree, darPath)
 	if errors.Is(err, errDarNotInTree) {
-		return nil, conclusivef(
+		return nil, fmt.Errorf(
 			"dar file %q not found at commit %s in %s; ensure the repository contains a pre-built .dar at that path",
 			dep.Git.DarPath, commitSHA, cloneURL,
 		)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%q at commit %s: %w", darPath, commitSHA, err)
+		return nil, &cloneRequiredError{fmt.Errorf("%q at commit %s: %w", darPath, commitSHA, err)}
 	}
 	if entry.Mode == filemode.Dir {
-		return nil, conclusivef("dar path %q at commit %s in %s is a directory, expected a .dar file", dep.Git.DarPath, commitSHA, cloneURL)
+		return nil, fmt.Errorf("dar path %q at commit %s in %s is a directory, expected a .dar file", dep.Git.DarPath, commitSHA, cloneURL)
 	}
 
 	// the file itself, asked for by the blob id recorded in the tree
 	file := memory.NewStorage()
 	if err := fetchObjects(ctx, cloneURL, file, []plumbing.Hash{entry.Hash}, false); err != nil {
-		return nil, err
+		return nil, fetchFailed(err)
 	}
 	blob, err := object.GetBlob(file, entry.Hash)
 	if err != nil {
-		return nil, fmt.Errorf("couldn't read %q at commit %s: %w", darPath, commitSHA, err)
+		return nil, &cloneRequiredError{fmt.Errorf("couldn't read %q at commit %s: %w", darPath, commitSHA, err)}
 	}
 	if blob.Size == 0 {
-		return nil, conclusivef(
+		return nil, fmt.Errorf(
 			"dar file %q at commit %s in %s is empty; ensure the repository contains a non-empty pre-built .dar at that path",
 			dep.Git.DarPath, commitSHA, cloneURL,
 		)
@@ -237,7 +215,7 @@ func findDarEntry(objects storer.EncodedObjectStorer, tree *object.Tree, darPath
 // contents (a shallow fetch filtered with blob:none). go-git names every object
 // by hashing its contents, so an object read back by its id is the one git
 // recorded.
-func fetchObjects(ctx context.Context, cloneURL string, objects storer.Storer, wants []plumbing.Hash, withoutBlobs bool) (err error) {
+func fetchObjects(ctx context.Context, cloneURL string, objects storer.Storer, wants []plumbing.Hash, withoutBlobs bool) error {
 	endpoint, err := transport.NewEndpoint(cloneURL)
 	if err != nil {
 		return err
@@ -261,7 +239,7 @@ func fetchObjects(ctx context.Context, cloneURL string, objects storer.Storer, w
 	request.Wants = wants
 	if withoutBlobs {
 		if !advertised.Capabilities.Supports(capability.Filter) || !advertised.Capabilities.Supports(capability.Shallow) {
-			return errPartialFetchUnsupported
+			return &cloneRequiredError{errPartialFetchUnsupported}
 		}
 		if err := request.Capabilities.Set(capability.Filter); err != nil {
 			return err
@@ -273,6 +251,15 @@ func fetchObjects(ctx context.Context, cloneURL string, objects storer.Storer, w
 		request.Depth = packp.DepthCommits(1)
 	}
 
+	// The repository is reachable, so from here on either the server refused a
+	// partial fetch or the transfer broke.
+	if err := receiveObjects(ctx, session, request, objects); err != nil {
+		return &cloneRequiredError{err}
+	}
+	return nil
+}
+
+func receiveObjects(ctx context.Context, session transport.UploadPackSession, request *packp.UploadPackRequest, objects storer.Storer) (err error) {
 	response, err := session.UploadPack(ctx, request)
 	if err != nil {
 		return err
