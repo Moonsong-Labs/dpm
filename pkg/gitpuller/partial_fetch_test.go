@@ -166,6 +166,21 @@ func TestGitDarPuller_fetchesTreesOncePerCommit(t *testing.T) {
 	assert.False(t, repoWasCloned(t, config, dep), "the repository must not be cloned")
 }
 
+// Fetching the trees downloads neither file contents nor history.
+func TestFetchCommitTrees_leavesOutFileContentsAndHistory(t *testing.T) {
+	repo := newTestRepo(t, true)
+	repo.commit(map[string]string{"dars/loyalty.dar": "first dar"})
+	commit := repo.commit(map[string]string{"dars/loyalty.dar": "second dar"})
+
+	objects, err := fetchCommitTrees(t.Context(), repo.cloneURL, commit)
+	require.NoError(t, err)
+
+	assert.Empty(t, objects.Blobs, "file contents must not be fetched")
+	assert.Len(t, objects.Trees, 2, "expected the root tree and dars/ of one commit")
+	assert.Len(t, objects.Commits, 1, "parent commits must not be fetched")
+	assert.Contains(t, objects.Commits, commit)
+}
+
 func TestGitDarPuller_partialFetchMatchesClone(t *testing.T) {
 	repo := newTestRepo(t, false)
 	commit := repo.commit(map[string]string{"daml/dars/loyalty.dar": "dar contents"})
